@@ -157,11 +157,82 @@ unsafe impl Send for Seeds {}
 
 /// A single packed BAM record, per the BAM spec:
 /// `[u32 le block_size][block_size bytes of record data]`.
+///
+/// The accessors decode the fixed-width core fields that follow `block_size`.
+/// They panic if `bytes` is shorter than the 4-byte `block_size` plus the
+/// 32-byte core, which a record from an [`AlignmentBatch`] never is.
 #[derive(Debug, Clone, Copy)]
 pub struct Record<'a> {
     /// Which input pair (index into the batch) produced this record.
     pub pair_idx: usize,
     pub bytes: &'a [u8],
+}
+
+impl Record<'_> {
+    /// The 16-bit FLAG.
+    #[must_use]
+    pub fn flags(&self) -> u16 {
+        u16::from_le_bytes([self.core()[14], self.core()[15]])
+    }
+
+    /// MAPQ, or `None` when unavailable (255).
+    #[must_use]
+    pub fn mapping_quality(&self) -> Option<u8> {
+        match self.core()[9] {
+            255 => None,
+            mapq => Some(mapq),
+        }
+    }
+
+    /// The reference sequence id, or `None` when unplaced (`-1`). An unmapped
+    /// read placed at its mate carries the mate's id.
+    #[must_use]
+    pub fn reference_sequence_id(&self) -> Option<usize> {
+        self.non_negative_at(0)
+    }
+
+    /// The 0-based leftmost position, or `None` when unplaced (`-1`). An
+    /// unmapped read placed at its mate carries the mate's position.
+    #[must_use]
+    pub fn alignment_start(&self) -> Option<usize> {
+        self.non_negative_at(4)
+    }
+
+    /// The mate's reference sequence id (RNEXT), or `None` when unplaced (`-1`).
+    #[must_use]
+    pub fn mate_reference_sequence_id(&self) -> Option<usize> {
+        self.non_negative_at(20)
+    }
+
+    /// The mate's 0-based leftmost position (PNEXT), or `None` when unplaced (`-1`).
+    #[must_use]
+    pub fn mate_alignment_start(&self) -> Option<usize> {
+        self.non_negative_at(24)
+    }
+
+    /// The signed observed template length (TLEN), `0` when unavailable.
+    #[must_use]
+    pub fn template_length(&self) -> i32 {
+        self.i32_at(28)
+    }
+
+    fn core(&self) -> &[u8] {
+        &self.bytes[4..36]
+    }
+
+    fn i32_at(&self, offset: usize) -> i32 {
+        let core = self.core();
+        i32::from_le_bytes([
+            core[offset],
+            core[offset + 1],
+            core[offset + 2],
+            core[offset + 3],
+        ])
+    }
+
+    fn non_negative_at(&self, offset: usize) -> Option<usize> {
+        usize::try_from(self.i32_at(offset)).ok()
+    }
 }
 
 /// Phase-2 output: packed BAM records from one batch of aligned pairs.
@@ -872,6 +943,113 @@ mod tests {
                 (RecordOrigin::Single(3), b"c".to_vec())
             ]
         );
+    }
+
+    struct Core {
+        ref_id: i32,
+        pos: i32,
+        mapq: u8,
+        flag: u16,
+        next_ref_id: i32,
+        next_pos: i32,
+        tlen: i32,
+    }
+
+    fn packed(core: &Core) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&core.ref_id.to_le_bytes());
+        body.extend_from_slice(&core.pos.to_le_bytes());
+        body.push(2);
+        body.push(core.mapq);
+        body.extend_from_slice(&4680u16.to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes());
+        body.extend_from_slice(&core.flag.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&core.next_ref_id.to_le_bytes());
+        body.extend_from_slice(&core.next_pos.to_le_bytes());
+        body.extend_from_slice(&core.tlen.to_le_bytes());
+        body.extend_from_slice(b"r\0");
+        let mut bytes = u32::try_from(body.len()).unwrap().to_le_bytes().to_vec();
+        bytes.extend_from_slice(&body);
+        bytes
+    }
+
+    #[test]
+    fn record_accessors_decode_mapped_core() {
+        let bytes = packed(&Core {
+            ref_id: 2,
+            pos: 1_000,
+            mapq: 60,
+            flag: 0x63,
+            next_ref_id: 3,
+            next_pos: 1_250,
+            tlen: -400,
+        });
+        let r = Record {
+            pair_idx: 0,
+            bytes: &bytes,
+        };
+        assert_eq!(r.flags(), 0x63);
+        assert_eq!(r.mapping_quality(), Some(60));
+        assert_eq!(r.reference_sequence_id(), Some(2));
+        assert_eq!(r.alignment_start(), Some(1_000));
+        assert_eq!(r.mate_reference_sequence_id(), Some(3));
+        assert_eq!(r.mate_alignment_start(), Some(1_250));
+        assert_eq!(r.template_length(), -400);
+    }
+
+    #[test]
+    fn record_accessors_decode_unplaced_core() {
+        let bytes = packed(&Core {
+            ref_id: -1,
+            pos: -1,
+            mapq: 255,
+            flag: 0x4d,
+            next_ref_id: -1,
+            next_pos: -1,
+            tlen: 0,
+        });
+        let r = Record {
+            pair_idx: 0,
+            bytes: &bytes,
+        };
+        assert_eq!(r.flags(), 0x4d);
+        assert_eq!(r.mapping_quality(), None);
+        assert_eq!(r.reference_sequence_id(), None);
+        assert_eq!(r.alignment_start(), None);
+        assert_eq!(r.mate_reference_sequence_id(), None);
+        assert_eq!(r.mate_alignment_start(), None);
+        assert_eq!(r.template_length(), 0);
+    }
+
+    #[test]
+    fn record_accessors_keep_zero_mapq() {
+        let bytes = packed(&Core {
+            ref_id: 0,
+            pos: 0,
+            mapq: 0,
+            flag: 0,
+            next_ref_id: -1,
+            next_pos: -1,
+            tlen: 0,
+        });
+        let r = Record {
+            pair_idx: 0,
+            bytes: &bytes,
+        };
+        assert_eq!(r.mapping_quality(), Some(0));
+        assert_eq!(r.reference_sequence_id(), Some(0));
+        assert_eq!(r.alignment_start(), Some(0));
+    }
+
+    #[test]
+    #[should_panic(expected = "out of range")]
+    fn record_accessors_panic_on_truncated_bytes() {
+        let r = Record {
+            pair_idx: 0,
+            bytes: &[0; 35],
+        };
+        let _ = r.flags();
     }
 
     #[test]
