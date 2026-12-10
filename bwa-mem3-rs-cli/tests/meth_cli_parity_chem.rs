@@ -178,7 +178,8 @@ fn run_cli(bwa: &str, fx: &Fixture, args: &[&str], env: &[(&str, &str)], tag: &s
 }
 
 /// `bwa-rs mem` with `args`, as SAM lines. One batch covers every pair, so
-/// both tools fit one insert-size model over the same reads (gotcha #14).
+/// both tools fit one insert-size model over the same reads (see "Byte parity
+/// and the insert-size cohort" in `docs/shim-internals.md`).
 fn run_rs(fx: &Fixture, args: &[&str]) -> Vec<String> {
     let bam = fx.dir.join("rs.bam");
     let status = Command::new(common::cli_bin())

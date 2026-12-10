@@ -6,7 +6,7 @@
  * `static_assert`s, so any field-order/size drift on a future vendor refresh
  * fails `cargo build` loudly instead of silently corrupting the offsets Rust
  * reads/writes through the bindgen view of the POD (the shim allocates the
- * real struct via `mem_opt_init()`; see the maintenance docs gotcha #2).
+ * real struct via `mem_opt_init()`; see docs/shim-internals.md).
  *
  * The bindgen `bindgen_test_layout_*` tests only check the generated Rust
  * struct against the C compiler's view of the POD — both derived from
@@ -31,7 +31,7 @@
  * `bwa_shim_types.h` hardcodes the flag bits and bindgen's
  * `allowlist_var("MEM_F_.*")` reads that POD copy, never upstream — so a
  * renumbered flag would silently corrupt `opt->flag` with no signal on either
- * side (maintenance docs gotcha #2, extended).
+ * side (see docs/shim-internals.md).
  *
  * The struct-tag rename trick above does NOT work for macros: they have one
  * namespace and no rename mechanism, so `#define MEM_F_PE POD_MEM_F_PE`

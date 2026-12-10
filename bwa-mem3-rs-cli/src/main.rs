@@ -249,7 +249,8 @@ fn run_mem(
         // bwa-mem3's own `mem_opt_apply_meth_defaults` rather than a copy: it
         // used to be a hand-ported copy and had already drifted, applying
         // bwameth's constants flat where upstream scales each by the match
-        // score (see gotcha #13, and `MemOpts::apply_meth_defaults`).
+        // score (see "Defaulted parameters are a silent-breakage surface" in
+        // `docs/shim-internals.md`, and `MemOpts::apply_meth_defaults`).
         //
         // `-C` (`copy_comment`) is part of upstream's bundle but is deliberately
         // not mirrored: it lives on `fastmap.cpp`'s local worker struct, not on
@@ -390,8 +391,8 @@ fn open_fastq(path: &std::path::Path) -> Result<Box<dyn BufRead>> {
 /// # Compat-target coverage
 ///
 /// `compat_target_t` (bwa-mem3 v0.9.0) carries the output-shaping switches;
-/// CLAUDE.md gotcha #15 tabulates each one. This writer honors `emit_hd` /
-/// `hd_line` through bwa-mem3's own `bwa_build_sam_hdr`
+/// "`compat_target_t` switches" in `docs/shim-internals.md` tabulates each one.
+/// This writer honors `emit_hd` / `hd_line` through bwa-mem3's own `bwa_build_sam_hdr`
 /// ([`BwaIndex::sam_header`]), which also writes `AH:*` on ALT contigs' `@SQ`;
 /// the record emitter honors `emit_mq` and `emit_hn`. `read_sidecar` is
 /// **deliberately not implemented**: it makes bwa-mem3 load an optional

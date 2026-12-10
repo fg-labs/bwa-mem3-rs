@@ -94,8 +94,26 @@ check on both x86_64 and arm64 Linux.
   per <https://conventionalcommits.org>).
 - Sign commits (`-S`). Session commits made without signing should be re-signed
   via `git rebase --exec 'git commit --amend --no-edit -S'` before merge.
-- Branch names: `JIRA-1234/initials_short-description` or similar.
+- Branch names: `<type>/<short-description>`, where `<type>` is a
+  Conventional Commits type (e.g. `feat/record-accessors`).
 - Never commit directly to `main`.
+
+### Merging a PR that another PR is stacked on
+
+Never pass `--delete-branch` when merging the base of a stacked PR: deleting a
+branch closes every PR that targets it, and a PR closed that way cannot be
+reopened. Merge the base without it, retarget the stacked PR with
+`gh pr edit <n> --base main`, then delete the branch as a separate step.
+
+Record the base tip before deleting the branch
+(`OLD_BASE=$(git rev-parse origin/<base-branch>)`). A squash merge shares no
+commit identity with the branch. Check that
+`git log --oneline "$OLD_BASE"..HEAD` lists only the stacked PR's own commits,
+then run `git fetch origin main` before restacking with
+`git rebase --onto origin/main "$OLD_BASE"`.
+To verify, compare the PR's patch (`git diff "$OLD_BASE" HEAD` before,
+`git diff origin/main HEAD` after), not its tree; hunk offsets may shift, but
+the changes should match.
 
 ## Updating the vendored `bwa-mem3` source
 
@@ -186,8 +204,9 @@ The script:
    depends on that default).
 
 After refreshing, run the full test suite against a real index to catch any
-upstream-API drift (`mem_kernel1_core`, `mem_kernel2_core`, `mem_matesw`,
-etc.).
+upstream-API drift (`mem_kernel1_core`, `mem_kernel2_core`, the batched
+mate-rescue calls, etc.), and work through the by-hand checklist at the end of
+`docs/shim-internals.md`.
 
 ## Releases
 

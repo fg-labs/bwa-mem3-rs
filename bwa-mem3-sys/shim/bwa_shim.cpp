@@ -11,7 +11,7 @@
  * form, and then emitting packed BAM bytes from `mem_aln_t` values
  * directly.
  *
- * See the maintenance docs for the intended shim semantics + known gotchas.
+ * See docs/shim-internals.md for the shim's contracts with the vendored source.
  */
 
 #include "bwa_shim.h"
@@ -44,7 +44,7 @@ mem_opt_t *mem_opt_init(void);  /* C++ linkage, matches bwamem.h */
 void mem_opt_fill_meth_mat(mem_opt_t *opt);  /* C++ linkage, matches bwamem.h */
 /* C linkage, unlike its neighbours above: bwa.h declares this one inside an
  * `extern "C"` block (bwa.h:94,106), so the mangled name would not resolve
- * (see CLAUDE.md gotcha #5). */
+ * (see "C++ linkage" in docs/shim-internals.md). */
 extern "C" void bwa_fill_scmat(int a, int b, int8_t mat[25]);
 
 extern "C" {
@@ -77,9 +77,9 @@ extern "C" {
      * above), so it too lives in bwa_shim_align.cpp. */
     char *shim_align_header_text(void *fmi, const mem_opt_t *opts);
     /* Calls upstream's mem_opt_apply_meth_defaults, which has C++ linkage
-     * (bwamem.h declares it outside any extern "C" block -- see gotcha #5), so
-     * it can only be reached from bwa_shim_align.cpp where the real header is
-     * included. */
+     * (bwamem.h declares it outside any extern "C" block -- see "C++ linkage" in
+     * docs/shim-internals.md), so it can only be reached from
+     * bwa_shim_align.cpp where the real header is included. */
     const char *shim_opts_apply_meth_defaults(mem_opt_t *opts, unsigned explicit_mask);
     /* Needs upstream's meth enums, so it lives beside the above. */
     const char *shim_opts_meth_context_error(const mem_opt_t *opts, int resolve_taps_default);

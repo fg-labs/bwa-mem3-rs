@@ -125,7 +125,7 @@ static void worker_alloc(worker_t &w, int tid)
      * shim_opts_alignable refuses, so it stays NULL here; worker_free still
      * frees it, as upstream's does. */
     w.alt_oa = NULL;
-    w.memo = NULL;   /* the shim runs its own read-pair memo (gotcha #19), never upstream's */
+    w.memo = NULL;   /* the shim runs its own read-pair memo, never upstream's */
     w.emit_prefix = NULL; w.emit_prefix_ctx = NULL;   /* no output streaming: the shim
                       * never runs upstream's worker_sam pass, which is what reads these */
     /* Vestigial worker_t members that nothing allocates (every real
@@ -500,7 +500,7 @@ static const bntseq_t *shim_header_bns(void *opaque) {
  * builder (bwa_build_sam_hdr, the one definition its SAM-text and --bam writers
  * share as of v0.17.0): @HD from opt->compat, then one generated @SQ per contig
  * (bwa_format_sq_line: SN, LN, and AH:* on an ALT contig). Two inputs are
- * deliberately NULL: the index sidecar (`read_sidecar`, gotcha #15) and @PG,
+ * deliberately NULL: the index sidecar (`read_sidecar`; see docs/shim-internals.md) and @PG,
  * which is the caller's to append. Under --meth the contigs are the original
  * reference's (shim_header_bns). Returns a malloc'd NUL-terminated string the
  * caller frees, or NULL on allocation failure. */
