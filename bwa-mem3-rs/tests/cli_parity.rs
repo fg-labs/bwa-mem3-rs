@@ -20,7 +20,8 @@
 //!
 //! `mem_pestat` runs per batch and its model feeds mate rescue, so two runs that
 //! split the same reads into different cohorts legitimately disagree on
-//! borderline pairs (see gotcha #14 in `CLAUDE.md`). This test aligns every pair
+//! borderline pairs (see "Byte parity and the insert-size cohort" in
+//! `docs/shim-internals.md`). This test aligns every pair
 //! in a single `align_batch` call and runs the CLI at `-t 1` on an input small
 //! enough to be one chunk, so both sides estimate one model over the same reads.
 //! With that held, parity is exact — every field of every record.

@@ -166,10 +166,11 @@ fn meth_cli_parity_supplementary_is_hard_clipped() {
     // SECONDARY (0x100) rather than supplementary. That is the MEM_F_NO_MULTI
     // path -- `emit_resolved_pair` tags the region with upstream's internal 0x10000
     // and `append_bam_record` remaps it to 0x100 on write (see the comment at
-    // bwa_shim_align.cpp's FLAG packing, and CLAUDE.md gotcha #12). The record
-    // still goes through `which != 0`, so it is hard-clipped and trimmed
-    // exactly like a 0x800 supplementary; which bit upstream chooses is beside
-    // the point for the rewrite under test, so match either.
+    // bwa_shim_align.cpp's FLAG packing, and "Secondary folding into `XA:Z`" in
+    // docs/shim-internals.md). The record still goes through `which != 0`, so it
+    // is hard-clipped and trimmed exactly like a 0x800 supplementary; which bit
+    // upstream chooses is beside the point for the rewrite under test, so match
+    // either.
     let cli_supp: Vec<&MethRec> = cli_split.iter().filter(|r| r.flag & 0x900 != 0).collect();
     assert_eq!(
         cli_supp.len(),
