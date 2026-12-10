@@ -932,7 +932,8 @@ fn idx_load_threads_clamps_non_positive_n_threads() {
 }
 
 /// `pestat` may be omitted only for a pair-free batch; a paired batch without
-/// a model is an error, not a silent per-batch re-estimate (gotcha #14).
+/// a model is an error, not a silent per-batch re-estimate (see "Byte
+/// parity and the insert-size cohort" in `docs/shim-internals.md`).
 #[test]
 fn pair_emit_requires_pestat_for_pairs() {
     let Some((_dir, prefix)) = common::phix_index() else {

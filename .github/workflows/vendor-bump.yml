@@ -311,7 +311,7 @@ jobs:
                  > /tmp/refresh.log 2>&1; then
             echo "failed=true" >> "$GITHUB_OUTPUT"
             # Do not fail the step: a crashed refresh must still file an
-            # issue with the reason. -DMATE_SORT=0 vanishing (gotcha #1) is
+            # issue with the reason. -DMATE_SORT=0 vanishing (docs/shim-internals.md) is
             # the loudest failure in the system and must not become a red
             # log with nothing to act on.
             exit 0

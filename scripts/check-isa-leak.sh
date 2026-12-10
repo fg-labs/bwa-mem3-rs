@@ -6,7 +6,8 @@
 # Only the avx512bw tier's code may use AVX-512: simd_dispatch.cpp picks that tier only on CPUs
 # that have it. Code shared between tiers that carries AVX-512 instructions makes the program die
 # with SIGILL on CPUs without it. Why that can happen, and how bwa-mem3-sys's link order prevents
-# it, is in bwa-mem3-sys/build.rs (step 4a) and CLAUDE.md gotcha #9.
+# it, is in bwa-mem3-sys/build.rs (step 4a) and "Per-tier kernel build and link order" in
+# docs/shim-internals.md.
 #
 # What is reported. A function is tier-only when its name carries the tier marker, or when every
 # direct call/jump to it comes from a tier-only function and nothing takes its address, computed to

@@ -408,7 +408,7 @@ check_structs() {
         # shellcheck disable=SC2016
         printf 'in `shim/bwa_shim_layout_assert.cpp` to match. The layout\n'
         printf 'assertions will fail the build until you do — that is the real\n'
-        printf 'guard; this section is just the heads-up (gotcha #2).\n'
+        printf 'guard; this section is just the heads-up (docs/shim-internals.md).\n'
     fi
 }
 
@@ -532,7 +532,7 @@ check_call_site_contracts() {
     printf 'read the diff and then re-check the shim call sites listed under it\n'
     printf '— a rename that breaks the build can hide a semantic change, and a\n'
     printf 'changed argument meaning is silent even with an identical signature\n'
-    printf '(gotchas #8 and #12).\n\n'
+    printf '(docs/shim-internals.md).\n\n'
     local entry fn path old new o n changed=0
     old="$(mktemp_tracked)"
     new="$(mktemp_tracked)"
@@ -576,7 +576,7 @@ check_call_site_contracts() {
             # Paths are shown repo-relative, not as $REPO_ROOT's absolute path.
             grep -rn -A3 -E "${fn}[[:space:]]*\\(" "$REPO_ROOT/bwa-mem3-sys/shim/" 2> /dev/null \
                 | sed "s|^$REPO_ROOT/||" \
-                || printf '(no direct call site in shim/ -- see gotcha #12 if this\nfunction is mirrored rather than called directly)\n'
+                || printf '(no direct call site in shim/ -- see docs/shim-internals.md if this\nfunction is mirrored rather than called directly)\n'
             printf '```\n\n'
         fi
         rm -f "$o" "$n"
@@ -863,8 +863,8 @@ Green CI is necessary but **not sufficient**. Before merging:
       `BWA_MEM3_RS_TEST_REF=/path/to/hg38.fa cargo test --workspace`
       covers `align_smoke`, `cli_parity`, `concurrency`, `phase_split`, and
       `shm_lifecycle`.
-- [ ] `bwa-mem3-py` (gotcha #10). It is outside the cargo workspace, so
-      nothing in CI compiles it. If any `mem_opt_t` field or enum changed,
+- [ ] `bwa-mem3-py`. The Python workflow builds it and runs pytest, but
+      a stale stub still passes. If any `mem_opt_t` field or enum changed,
       check `bwa-mem3-py/src/lib.rs` **and** the hand-written stub
       `bwa-mem3-py/python/bwa_mem3/_bwa_mem3.pyi` — mypy only checks the stub
       for self-consistency and never imports the `.so`, so drift is silent.
