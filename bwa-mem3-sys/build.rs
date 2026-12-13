@@ -100,8 +100,9 @@ fn main() {
 
     // 3. Apply any patches in patches/ lexicographic order. None ship today:
     // mem_pair_resolve_batch_post landed upstream in fg-labs/bwa-mem3#515, so
-    // the vendored tree provides it directly (see CLAUDE.md gotcha #18). The
-    // loop stays so a future refresh can carry a patch without a build.rs edit.
+    // the vendored tree provides it directly (see "Mate rescue" in
+    // docs/shim-internals.md). The loop stays so a future refresh can carry a
+    // patch without a build.rs edit.
     let patches_dir = manifest.join("patches");
     if patches_dir.is_dir() {
         let mut patches: Vec<_> = fs::read_dir(&patches_dir)
@@ -218,7 +219,8 @@ fn main() {
     build.file(manifest.join("shim/bwa_shim_align.cpp"));
     // Symbol-free TU: static_asserts the POD mem_opt_t/mem_pestat_t layout
     // against upstream's real bwamem.h so a future vendor refresh can't
-    // silently misalign the offsets Rust reads/writes (maintenance docs gotcha #2).
+    // silently misalign the offsets Rust reads/writes (see "`mem_opt_t` /
+    // `mem_pestat_t` layouts are mirrored" in docs/shim-internals.md).
     build.file(manifest.join("shim/bwa_shim_layout_assert.cpp"));
     build.include(manifest.join("shim"));
     build.include(&vendor_src);
