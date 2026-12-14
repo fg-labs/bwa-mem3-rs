@@ -2542,3 +2542,42 @@ fn the_longest_read_name_survives_the_arena() {
         assert_eq!(&body[32..32 + l_name - 1], name.as_slice());
     }
 }
+
+/// `AlignmentBatch::get` and the contig getters check their index rather than
+/// letting the shim read its arrays out of bounds.
+#[test]
+fn batch_and_contig_getters_reject_an_index_past_the_end() {
+    let Some(idx) = shared_idx() else {
+        eprintln!("skip: bwa-mem3 not available to build a PhiX index");
+        return;
+    };
+    let opts = MemOpts::new().unwrap();
+    let (names, r1, r2) = pairs(2);
+    let qual = vec![b'I'; 150];
+    let pv: Vec<ReadPair<'_>> = (0..2)
+        .map(|i| ReadPair {
+            name_r1: names[i].as_bytes(),
+            seq_r1: &r1[i],
+            qual_r1: Some(&qual),
+            name_r2: names[i].as_bytes(),
+            seq_r2: &r2[i],
+            qual_r2: Some(&qual),
+        })
+        .collect();
+    let (batch, _) = align_batch(&idx, &opts, &pv, None).unwrap();
+    let n = batch.len();
+    assert!(n > 0);
+    let _ = batch.get(n - 1).flags();
+    let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| batch.get(n)))
+        .expect_err("get(len()) must panic");
+    let msg = err.downcast_ref::<String>().map_or("", String::as_str);
+    assert!(msg.contains("record index"), "unexpected panic: {msg}");
+
+    let contigs = idx.n_contigs();
+    assert_eq!(idx.contig_name(contigs), "");
+    assert!(idx.contig_len(contigs - 1) > 0);
+    let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| idx.contig_len(contigs)))
+        .expect_err("contig_len(n_contigs()) must panic");
+    let msg = err.downcast_ref::<String>().map_or("", String::as_str);
+    assert!(msg.contains("contig index"), "unexpected panic: {msg}");
+}

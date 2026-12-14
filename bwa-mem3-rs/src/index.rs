@@ -276,20 +276,18 @@ impl BwaIndex {
     /// not UTF-8.
     #[must_use]
     pub fn contig_name(&self, i: usize) -> &str {
-        unsafe {
-            let c = bwa_mem3_sys::bwa_shim_idx_contig_name(self.handle, i);
-            if c.is_null() {
-                ""
-            } else {
-                CStr::from_ptr(c).to_str().unwrap_or("")
-            }
-        }
+        self.checked_contig_name(i).unwrap_or("")
     }
 
     /// Contig `i`'s name, or an error where [`contig_name`](Self::contig_name)
     /// would return `""`: no such contig, an empty name, or one that is not
     /// UTF-8.
     fn checked_contig_name(&self, i: usize) -> Result<&str> {
+        if i >= self.n_contigs() {
+            return Err(Error::Shim(format!(
+                "bam_header: no contig {i} in the index"
+            )));
+        }
         // SAFETY: the handle is live; the shim returns NULL or a pointer to a
         // NUL-terminated name owned by the index, which outlives `&self`.
         let name = unsafe {
@@ -304,19 +302,30 @@ impl BwaIndex {
             Some(Err(e)) => Err(Error::Shim(format!(
                 "bam_header: contig {i}'s name is not UTF-8: {e}"
             ))),
-            None => Err(Error::Shim(format!(
-                "bam_header: no contig {i} in the index"
-            ))),
+            None => Err(Error::Shim(format!("bam_header: contig {i} has no name"))),
         }
     }
 
+    /// Contig `i`'s length.
+    ///
+    /// # Panics
+    ///
+    /// If `i >= self.n_contigs()`.
     #[must_use]
     pub fn contig_len(&self, i: usize) -> i64 {
+        let n = self.n_contigs();
+        assert!(i < n, "contig index {i} out of bounds for an index of {n}");
+        self.contig_len_at(i)
+    }
+
+    /// Contig `i`'s length without the bounds check; `i` must be below
+    /// `n_contigs()`.
+    fn contig_len_at(&self, i: usize) -> i64 {
         unsafe { bwa_mem3_sys::bwa_shim_idx_contig_len(self.handle, i) }
     }
 
     pub fn contigs(&self) -> impl Iterator<Item = (&str, i64)> + '_ {
-        (0..self.n_contigs()).map(move |i| (self.contig_name(i), self.contig_len(i)))
+        (0..self.n_contigs()).map(move |i| (self.contig_name(i), self.contig_len_at(i)))
     }
 
     /// The SAM header text `bwa-mem3 mem` writes for this index under `opts`,
@@ -396,7 +405,7 @@ impl BwaIndex {
         out.extend_from_slice(text.as_bytes());
         out.extend_from_slice(&n_ref.to_le_bytes());
         for i in 0..self.n_contigs() {
-            let (name, len) = (self.checked_contig_name(i)?, self.contig_len(i));
+            let (name, len) = (self.checked_contig_name(i)?, self.contig_len_at(i));
             let l_name = bam_header_field(name.len() + 1, "a contig name length", false)?;
             out.extend_from_slice(&l_name.to_le_bytes());
             out.extend_from_slice(name.as_bytes());

@@ -158,9 +158,17 @@ unsafe impl Send for Seeds {}
 /// A single packed BAM record, per the BAM spec:
 /// `[u32 le block_size][block_size bytes of record data]`.
 ///
-/// The accessors decode the fixed-width core fields that follow `block_size`.
-/// They panic if `bytes` is shorter than the 4-byte `block_size` plus the
-/// 32-byte core, which a record from an [`AlignmentBatch`] never is.
+/// The accessors decode the fixed-width core fields that follow `block_size`,
+/// through [`body`](Self::body). `bytes` must include the `block_size`
+/// prefix: a [`RecordSink`] body has none, so decode one with [`RecordBody`]
+/// instead of wrapping it in a `Record`, which would read every field 4 bytes
+/// off.
+///
+/// # Panics
+///
+/// Every accessor panics if `bytes` is shorter than the 4-byte `block_size`
+/// plus the 32-byte core, or if `block_size` is not `bytes.len() - 4`. A
+/// record from an [`AlignmentBatch`] is never either.
 #[derive(Debug, Clone, Copy)]
 pub struct Record<'a> {
     /// Which input pair (index into the batch) produced this record.
@@ -168,11 +176,112 @@ pub struct Record<'a> {
     pub bytes: &'a [u8],
 }
 
-impl Record<'_> {
+impl<'a> Record<'a> {
+    /// The record without its `block_size` prefix, for the core-field
+    /// accessors.
+    ///
+    /// # Panics
+    ///
+    /// If `bytes` is shorter than the 4-byte `block_size` plus the 32-byte
+    /// core, or if `block_size` is not `bytes.len() - 4` (as when `bytes` is
+    /// a [`RecordSink`] body, which has no prefix: use [`RecordBody`]).
+    #[must_use]
+    pub fn body(&self) -> RecordBody<'a> {
+        let len = self.bytes.len();
+        assert!(
+            len >= 4 + CORE_LEN,
+            "packed BAM record of {len} bytes is shorter than block_size plus its \
+             {CORE_LEN}-byte core"
+        );
+        let block_size = u32::from_le_bytes(self.bytes[..4].try_into().unwrap());
+        assert!(
+            usize::try_from(block_size).is_ok_and(|b| b == len - 4),
+            "packed BAM record of {len} bytes has block_size {block_size}, not {}; \
+             a RecordSink body has no block_size prefix, so decode it with RecordBody",
+            len - 4
+        );
+        RecordBody::new(&self.bytes[4..])
+    }
+
+    /// See [`RecordBody::flags`].
+    #[must_use]
+    pub fn flags(&self) -> u16 {
+        self.body().flags()
+    }
+
+    /// See [`RecordBody::mapping_quality`].
+    #[must_use]
+    pub fn mapping_quality(&self) -> Option<u8> {
+        self.body().mapping_quality()
+    }
+
+    /// See [`RecordBody::reference_sequence_id`].
+    #[must_use]
+    pub fn reference_sequence_id(&self) -> Option<usize> {
+        self.body().reference_sequence_id()
+    }
+
+    /// See [`RecordBody::alignment_start`]. 0-based, unlike noodles'.
+    #[must_use]
+    pub fn alignment_start(&self) -> Option<usize> {
+        self.body().alignment_start()
+    }
+
+    /// See [`RecordBody::mate_reference_sequence_id`].
+    #[must_use]
+    pub fn mate_reference_sequence_id(&self) -> Option<usize> {
+        self.body().mate_reference_sequence_id()
+    }
+
+    /// See [`RecordBody::mate_alignment_start`]. 0-based, unlike noodles'.
+    #[must_use]
+    pub fn mate_alignment_start(&self) -> Option<usize> {
+        self.body().mate_alignment_start()
+    }
+
+    /// See [`RecordBody::template_length`].
+    #[must_use]
+    pub fn template_length(&self) -> i32 {
+        self.body().template_length()
+    }
+}
+
+/// Length of the fixed-width core at the start of a BAM record body.
+const CORE_LEN: usize = 32;
+
+/// A packed BAM record body: the record without its `u32 block_size` prefix,
+/// as a [`RecordSink`] receives it and [`RecordVec`] stores it. Decodes the
+/// fixed-width core fields; [`Record`] delegates to it.
+///
+/// The names follow noodles-bam's record accessors, but positions are 0-based
+/// `usize`, where noodles returns a 1-based `Position`. They map onto
+/// [`AlignedFields`](crate::AlignedFields) as `flags` = `flag`,
+/// `mapping_quality` = `mapq`, `reference_sequence_id` = `tid`,
+/// `alignment_start` = `pos`, `mate_reference_sequence_id` = `next_tid`,
+/// `mate_alignment_start` = `next_pos` and `template_length` = `tlen`, with
+/// negative ids and positions and MAPQ 255 mapped to `None`.
+///
+/// # Panics
+///
+/// Every accessor panics if the body is shorter than its 32-byte core.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordBody<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> RecordBody<'a> {
+    /// Wrap a record body (no `block_size` prefix). The length is checked by
+    /// each accessor, not here.
+    #[must_use]
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes }
+    }
+
     /// The 16-bit FLAG.
     #[must_use]
     pub fn flags(&self) -> u16 {
-        u16::from_le_bytes([self.core()[14], self.core()[15]])
+        let core = self.core();
+        u16::from_le_bytes([core[14], core[15]])
     }
 
     /// MAPQ, or `None` when unavailable (255).
@@ -184,27 +293,34 @@ impl Record<'_> {
         }
     }
 
-    /// The reference sequence id, or `None` when unplaced (`-1`). An unmapped
-    /// read placed at its mate carries the mate's id.
+    /// The reference sequence id, or `None` when negative (the spec's `-1`,
+    /// unplaced). An unmapped read placed at its mate carries the mate's id.
     #[must_use]
     pub fn reference_sequence_id(&self) -> Option<usize> {
         self.non_negative_at(0)
     }
 
-    /// The 0-based leftmost position, or `None` when unplaced (`-1`). An
-    /// unmapped read placed at its mate carries the mate's position.
+    /// The 0-based leftmost position, or `None` when negative (the spec's
+    /// `-1`, unplaced). An unmapped read placed at its mate carries the mate's
+    /// position.
     #[must_use]
     pub fn alignment_start(&self) -> Option<usize> {
         self.non_negative_at(4)
     }
 
-    /// The mate's reference sequence id (RNEXT), or `None` when unplaced (`-1`).
+    /// The mate's reference sequence id (RNEXT), or `None` when negative (the
+    /// spec's `-1`, unplaced). An unmapped mate placed at this read reports
+    /// this read's id, so `Some` does not mean the mate is mapped: check FLAG
+    /// `0x8`.
     #[must_use]
     pub fn mate_reference_sequence_id(&self) -> Option<usize> {
         self.non_negative_at(20)
     }
 
-    /// The mate's 0-based leftmost position (PNEXT), or `None` when unplaced (`-1`).
+    /// The mate's 0-based leftmost position (PNEXT), or `None` when negative
+    /// (the spec's `-1`, unplaced). An unmapped mate placed at this read
+    /// reports this read's position, so `Some` does not mean the mate is
+    /// mapped: check FLAG `0x8`.
     #[must_use]
     pub fn mate_alignment_start(&self) -> Option<usize> {
         self.non_negative_at(24)
@@ -216,18 +332,17 @@ impl Record<'_> {
         self.i32_at(28)
     }
 
-    fn core(&self) -> &[u8] {
-        &self.bytes[4..36]
+    fn core(&self) -> &'a [u8; CORE_LEN] {
+        assert!(
+            self.bytes.len() >= CORE_LEN,
+            "packed BAM record body of {} bytes is shorter than its {CORE_LEN}-byte core",
+            self.bytes.len()
+        );
+        self.bytes[..CORE_LEN].try_into().unwrap()
     }
 
     fn i32_at(&self, offset: usize) -> i32 {
-        let core = self.core();
-        i32::from_le_bytes([
-            core[offset],
-            core[offset + 1],
-            core[offset + 2],
-            core[offset + 3],
-        ])
+        i32::from_le_bytes(self.core()[offset..offset + 4].try_into().unwrap())
     }
 
     fn non_negative_at(&self, offset: usize) -> Option<usize> {
@@ -249,8 +364,20 @@ impl AlignmentBatch {
         self.len() == 0
     }
 
+    /// Record `i`, in emission order.
+    ///
+    /// # Panics
+    ///
+    /// If `i >= self.len()`.
     #[must_use]
     pub fn get(&self, i: usize) -> Record<'_> {
+        let n = self.len();
+        assert!(i < n, "record index {i} out of bounds for a batch of {n}");
+        self.record_at(i)
+    }
+
+    /// Record `i` without the bounds check; `i` must be below `len()`.
+    fn record_at(&self, i: usize) -> Record<'_> {
         let pair_idx = unsafe { bwa_mem3_sys::bwa_shim_batch_pair_idx(self.handle, i) };
         let ptr = unsafe { bwa_mem3_sys::bwa_shim_batch_record_ptr(self.handle, i) };
         let len = unsafe { bwa_mem3_sys::bwa_shim_batch_record_len(self.handle, i) };
@@ -259,7 +386,7 @@ impl AlignmentBatch {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = Record<'_>> + '_ {
-        (0..self.len()).map(move |i| self.get(i))
+        (0..self.len()).map(move |i| self.record_at(i))
     }
 
     /// Group records by source pair index. Allocates one `Vec` per pair.
@@ -687,7 +814,8 @@ pub enum RecordOrigin {
 
 /// Receives packed BAM record **bodies** (no `u32 block_size` prefix) as they
 /// are emitted, in input order: pairs (R1 side then R2 side, primary then
-/// supplementary), then singles.
+/// supplementary), then singles. Decode a body's core fields with
+/// [`RecordBody`].
 ///
 /// # Contract
 ///
@@ -955,6 +1083,9 @@ mod tests {
         tlen: i32,
     }
 
+    /// A packed record (`block_size` prefix included) with the given core and
+    /// read name `r`. `bin` (4680) and `n_cigar_op` (0) are fixed whatever the
+    /// placement: the accessors never read them.
     fn packed(core: &Core) -> Vec<u8> {
         let mut body = Vec::new();
         body.extend_from_slice(&core.ref_id.to_le_bytes());
@@ -974,28 +1105,65 @@ mod tests {
         bytes
     }
 
+    fn record(bytes: &[u8]) -> Record<'_> {
+        Record { pair_idx: 0, bytes }
+    }
+
+    /// Every non-zero field fills all of its bytes, with values that differ in
+    /// every byte, so a decoder reading too few bytes or the wrong offset
+    /// fails (TLEN is 0 here; the proper-pair test covers it). The mates are
+    /// on different references, so the pair is not proper (no
+    /// `0x2`) and TLEN is 0, as the spec requires; FLAG `0x841` (paired, first
+    /// in pair, supplementary) sets its high byte.
     #[test]
-    fn record_accessors_decode_mapped_core() {
+    fn record_accessors_decode_every_byte_of_a_mapped_core() {
         let bytes = packed(&Core {
-            ref_id: 2,
-            pos: 1_000,
+            ref_id: 0x0102_0304,
+            pos: 0x0A0B_0C0D,
             mapq: 60,
-            flag: 0x63,
-            next_ref_id: 3,
-            next_pos: 1_250,
-            tlen: -400,
+            flag: 0x841,
+            next_ref_id: 0x0506_0708,
+            next_pos: 0x0E0F_1011,
+            tlen: 0,
         });
-        let r = Record {
-            pair_idx: 0,
-            bytes: &bytes,
-        };
-        assert_eq!(r.flags(), 0x63);
+        let r = record(&bytes);
+        assert_eq!(r.flags(), 0x841);
         assert_eq!(r.mapping_quality(), Some(60));
-        assert_eq!(r.reference_sequence_id(), Some(2));
-        assert_eq!(r.alignment_start(), Some(1_000));
-        assert_eq!(r.mate_reference_sequence_id(), Some(3));
-        assert_eq!(r.mate_alignment_start(), Some(1_250));
-        assert_eq!(r.template_length(), -400);
+        assert_eq!(r.reference_sequence_id(), Some(0x0102_0304));
+        assert_eq!(r.alignment_start(), Some(0x0A0B_0C0D));
+        assert_eq!(r.mate_reference_sequence_id(), Some(0x0506_0708));
+        assert_eq!(r.mate_alignment_start(), Some(0x0E0F_1011));
+        assert_eq!(r.template_length(), 0);
+    }
+
+    /// A proper pair on one reference: the leftmost read's TLEN is positive,
+    /// the rightmost's is its negation, and both fill all four bytes.
+    #[test]
+    fn record_accessors_decode_a_proper_pair_template_length() {
+        let tlen = 0x0123_4567;
+        let pos = 0x0A0B_0C0D;
+        let mate_pos = pos + tlen - 150;
+        for (this, other, flag, expected) in
+            [(pos, mate_pos, 0x63, tlen), (mate_pos, pos, 0x93, -tlen)]
+        {
+            let bytes = packed(&Core {
+                ref_id: 0x0102_0304,
+                pos: this,
+                mapq: 60,
+                flag,
+                next_ref_id: 0x0102_0304,
+                next_pos: other,
+                tlen: expected,
+            });
+            let r = record(&bytes);
+            assert_eq!(r.flags(), flag);
+            assert_eq!(r.alignment_start(), Some(usize::try_from(this).unwrap()));
+            assert_eq!(
+                r.mate_alignment_start(),
+                Some(usize::try_from(other).unwrap())
+            );
+            assert_eq!(r.template_length(), expected);
+        }
     }
 
     #[test]
@@ -1009,10 +1177,7 @@ mod tests {
             next_pos: -1,
             tlen: 0,
         });
-        let r = Record {
-            pair_idx: 0,
-            bytes: &bytes,
-        };
+        let r = record(&bytes);
         assert_eq!(r.flags(), 0x4d);
         assert_eq!(r.mapping_quality(), None);
         assert_eq!(r.reference_sequence_id(), None);
@@ -1033,23 +1198,109 @@ mod tests {
             next_pos: -1,
             tlen: 0,
         });
-        let r = Record {
-            pair_idx: 0,
-            bytes: &bytes,
-        };
+        let r = record(&bytes);
         assert_eq!(r.mapping_quality(), Some(0));
         assert_eq!(r.reference_sequence_id(), Some(0));
         assert_eq!(r.alignment_start(), Some(0));
     }
 
+    /// `RecordBody` decodes a sink-style body (no prefix). The values fill
+    /// every byte and are not meant to form a valid alignment.
     #[test]
-    #[should_panic(expected = "out of range")]
+    fn record_body_decodes_an_unprefixed_body() {
+        let bytes = packed(&Core {
+            ref_id: 0x0102_0304,
+            pos: 0x0A0B_0C0D,
+            mapq: 37,
+            flag: 0x0963,
+            next_ref_id: -1,
+            next_pos: 0x0E0F_1011,
+            tlen: -0x0123_4567,
+        });
+        let b = RecordBody::new(&bytes[4..]);
+        assert_eq!(b.flags(), 0x0963);
+        assert_eq!(b.mapping_quality(), Some(37));
+        assert_eq!(b.reference_sequence_id(), Some(0x0102_0304));
+        assert_eq!(b.alignment_start(), Some(0x0A0B_0C0D));
+        assert_eq!(b.mate_reference_sequence_id(), None);
+        assert_eq!(b.mate_alignment_start(), Some(0x0E0F_1011));
+        assert_eq!(b.template_length(), -0x0123_4567);
+    }
+
+    /// The documented boundary from both sides: block_size plus the 32-byte
+    /// core decodes, one byte less panics. The values are arbitrary, not a
+    /// valid alignment.
+    #[test]
+    fn record_accessors_decode_exactly_block_size_plus_core() {
+        let mut bytes = packed(&Core {
+            ref_id: 1,
+            pos: 2,
+            mapq: 3,
+            flag: 0x841,
+            next_ref_id: 4,
+            next_pos: 5,
+            tlen: -6,
+        });
+        bytes.truncate(4 + CORE_LEN);
+        bytes[..4].copy_from_slice(&32u32.to_le_bytes());
+        let r = record(&bytes);
+        assert_eq!(r.flags(), 0x841);
+        assert_eq!(r.template_length(), -6);
+        let b = RecordBody::new(&bytes[4..]);
+        assert_eq!(b.flags(), 0x841);
+        assert_eq!(b.template_length(), -6);
+    }
+
+    #[test]
+    #[should_panic(expected = "shorter than block_size plus its 32-byte core")]
     fn record_accessors_panic_on_truncated_bytes() {
-        let r = Record {
-            pair_idx: 0,
-            bytes: &[0; 35],
-        };
-        let _ = r.flags();
+        let _ = record(&[0; 35]).flags();
+    }
+
+    /// Any negative id or position is `None`, not only the spec's `-1`.
+    #[test]
+    fn record_accessors_map_every_negative_placement_to_none() {
+        let bytes = packed(&Core {
+            ref_id: i32::MIN,
+            pos: -2,
+            mapq: 0,
+            flag: 0x4,
+            next_ref_id: -2,
+            next_pos: i32::MIN,
+            tlen: 0,
+        });
+        let r = record(&bytes);
+        assert_eq!(r.reference_sequence_id(), None);
+        assert_eq!(r.alignment_start(), None);
+        assert_eq!(r.mate_reference_sequence_id(), None);
+        assert_eq!(r.mate_alignment_start(), None);
+    }
+
+    /// A `RecordSink` body wrapped in a `Record` has no `block_size` prefix:
+    /// its refID is read as one, and the mismatch panics instead of decoding
+    /// every field 4 bytes off.
+    #[test]
+    #[should_panic(expected = "decode it with RecordBody")]
+    fn record_accessors_panic_on_a_body_without_block_size() {
+        let bytes = packed(&Core {
+            ref_id: 0,
+            pos: 1_000,
+            mapq: 60,
+            flag: 0x63,
+            next_ref_id: 0,
+            next_pos: 1_250,
+            tlen: 400,
+        });
+        // A real body is longer than the core: SEQ, QUAL and tags follow it.
+        let mut body = bytes[4..].to_vec();
+        body.resize(200, 0);
+        let _ = record(&body).flags();
+    }
+
+    #[test]
+    #[should_panic(expected = "shorter than its 32-byte core")]
+    fn record_body_accessors_panic_on_truncated_body() {
+        let _ = RecordBody::new(&[0; 31]).template_length();
     }
 
     #[test]

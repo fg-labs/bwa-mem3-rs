@@ -12,8 +12,8 @@ use std::sync::{Arc, OnceLock};
 
 use bwa_mem3_rs::{
     AlignScratch, AlignedFields, AlignedFieldsSink, BwaIndex, Error, IdBases, Mate, MemOpts,
-    MemPeStat, ReadPair, RecordOrigin, RecordSink, RecordVec, ResidentCohort, ResidentRange,
-    SingleRead,
+    MemPeStat, ReadPair, RecordBody, RecordOrigin, RecordSink, RecordVec, ResidentCohort,
+    ResidentRange, SingleRead,
 };
 
 #[path = "../../../bwa-mem3-rs-cli/tests/phix_seq.rs"]
@@ -379,6 +379,11 @@ pub struct FieldRecord {
     pub fields: String,
     pub flag: u16,
     pub tid: i32,
+    pub pos: i32,
+    pub next_tid: i32,
+    pub next_pos: i32,
+    pub tlen: i32,
+    pub mapq: u8,
     pub query_len: usize,
     pub read_len: usize,
     pub has_sa: bool,
@@ -604,6 +609,11 @@ impl AlignedFieldsSink for FieldCollector<'_> {
             fields: format!("{f:?}"),
             flag: f.flag,
             tid: f.tid,
+            pos: f.pos,
+            next_tid: f.next_tid,
+            next_pos: f.next_pos,
+            tlen: f.tlen,
+            mapq: f.mapq,
             query_len: f.query_end - f.query_start,
             read_len: read.seq.len(),
             has_sa: f.sa.is_some(),
@@ -789,6 +799,7 @@ pub fn assert_fields_match_packed(
                 got.fields
             );
         }
+        assert_record_body_matches_fields(body, got, &format!("{label} sub={sub} record {n}"));
         let expected_mate = match got.origin {
             RecordOrigin::Pair(_) if got.flag & 0x80 != 0 => Mate::R2,
             _ => Mate::R1,
@@ -802,6 +813,33 @@ pub fn assert_fields_match_packed(
         );
         coverage.add(got);
     }
+}
+
+/// `RecordBody`'s accessors over a packed body agree with the structured
+/// sink's fields for the same record, under the documented mapping (negative
+/// ids and positions, and MAPQ 255, become `None`).
+pub fn assert_record_body_matches_fields(body: &[u8], got: &FieldRecord, what: &str) {
+    let b = RecordBody::new(body);
+    let placed = |v: i32| usize::try_from(v).ok();
+    assert_eq!(b.flags(), got.flag, "{what}: flags");
+    assert_eq!(
+        b.mapping_quality(),
+        (got.mapq != 255).then_some(got.mapq),
+        "{what}: mapping_quality"
+    );
+    assert_eq!(b.reference_sequence_id(), placed(got.tid), "{what}: tid");
+    assert_eq!(b.alignment_start(), placed(got.pos), "{what}: pos");
+    assert_eq!(
+        b.mate_reference_sequence_id(),
+        placed(got.next_tid),
+        "{what}: next_tid"
+    );
+    assert_eq!(
+        b.mate_alignment_start(),
+        placed(got.next_pos),
+        "{what}: next_pos"
+    );
+    assert_eq!(b.template_length(), got.tlen, "{what}: tlen");
 }
 
 // ---------------------------------------------------------------------------

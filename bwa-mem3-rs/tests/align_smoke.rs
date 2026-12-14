@@ -2,9 +2,6 @@
 //!
 //! Skipped unless `BWA_MEM3_RS_TEST_REF` points at a prebuilt bwa-mem3 index
 //! (i.e. the prefix such that `<prefix>.bwt.2bit.64` exists).
-//!
-//! NOTE: the current shim emits SAM lines (not packed BAM) in
-//! `Record::bytes`; this test verifies structure, not byte format.
 
 use bwa_mem3_rs::{align_batch, BwaIndex, MemOpts, ReadPair};
 
@@ -72,6 +69,19 @@ fn align_batch_returns_records() {
         let n_cigar = u16::from_le_bytes([core[12], core[13]]) as usize;
         let flag = u16::from_le_bytes([core[14], core[15]]);
         let l_seq = i32::from_le_bytes([core[16], core[17], core[18], core[19]]) as usize;
+        let next_ref_id = i32::from_le_bytes([core[20], core[21], core[22], core[23]]);
+        let next_pos = i32::from_le_bytes([core[24], core[25], core[26], core[27]]);
+        let tlen = i32::from_le_bytes([core[28], core[29], core[30], core[31]]);
+
+        // The typed accessors agree with this independent decode.
+        let placed = |v: i32| usize::try_from(v).ok();
+        assert_eq!(r.flags(), flag);
+        assert_eq!(r.mapping_quality(), (mapq != 255).then_some(mapq));
+        assert_eq!(r.reference_sequence_id(), placed(ref_id));
+        assert_eq!(r.alignment_start(), placed(pos));
+        assert_eq!(r.mate_reference_sequence_id(), placed(next_ref_id));
+        assert_eq!(r.mate_alignment_start(), placed(next_pos));
+        assert_eq!(r.template_length(), tlen);
 
         // read_name starts at offset 32, NUL-terminated.
         let name_bytes = &core[32..32 + l_read_name - 1];

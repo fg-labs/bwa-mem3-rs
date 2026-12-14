@@ -39,7 +39,10 @@ let pairs = vec![ReadPair {
 let (aln, _pestat) = align_batch(&idx, &opts, &pairs, None)?;
 for record in aln.iter() {
     // record.bytes is a packed BAM record: [u32 le block_size][data].
-    // Feed to noodles_bam, rust-htslib, or your own BGZF writer.
+    // Feed to noodles_bam, rust-htslib, or your own BGZF writer, or read
+    // the core fields directly (Option<usize>, None when unplaced; positions
+    // are 0-based):
+    let (tid, pos) = (record.reference_sequence_id(), record.alignment_start());
 }
 ```
 

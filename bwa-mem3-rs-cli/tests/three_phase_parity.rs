@@ -31,7 +31,7 @@ use std::process::Command;
 
 use bwa_mem3_rs::{
     pair_emit, seed_extend, AlignScratch, AlnRegs, BwaIndex, IdBases, MemOpts, MemPeStat,
-    ReadBatch, ReadPair, SingleRead,
+    ReadBatch, ReadPair, RecordBody, SingleRead,
 };
 use rayon::prelude::*;
 use rstest::{fixture, rstest};
@@ -839,7 +839,7 @@ impl BamRecord {
     }
 
     fn flag(&self) -> u16 {
-        u16::from_le_bytes([self.core[14], self.core[15]])
+        RecordBody::new(&self.core).flags()
     }
 }
 

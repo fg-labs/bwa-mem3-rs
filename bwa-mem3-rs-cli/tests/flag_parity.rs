@@ -17,17 +17,6 @@ mod phix_seq;
 
 use bwa_mem3_rs::{align_batch, BwaIndex, MemOpts, ReadPair};
 
-/// Read a 16-bit little-endian flag from a packed BAM record.
-/// Layout: [u32 block_size][refID i32][pos i32][l_read_name u8][mapq u8]
-///         [bin u16][n_cigar u16][flag u16]...
-fn flag_of(bam_rec_bytes: &[u8]) -> u16 {
-    assert!(bam_rec_bytes.len() >= 4 + 16);
-    // Skip 4-byte block_size + 4 (refID) + 4 (pos) + 1 (l_read_name) +
-    // 1 (mapq) + 2 (bin) + 2 (n_cigar_op) = 18 bytes, then read 2-byte flag.
-    let flag_off = 4 + 4 + 4 + 1 + 1 + 2 + 2;
-    u16::from_le_bytes([bam_rec_bytes[flag_off], bam_rec_bytes[flag_off + 1]])
-}
-
 /// Read is primary (neither secondary 0x100 nor supplementary 0x800).
 fn is_primary(flag: u16) -> bool {
     flag & 0x900 == 0
@@ -90,7 +79,7 @@ fn primary_records_have_proper_pair_and_self_reverse_flags() {
     let mut n_r2_primary = 0u32; // 0x80 (last in pair)
 
     for rec in aln.iter() {
-        let f = flag_of(rec.bytes);
+        let f = rec.flags();
         if !is_primary(f) {
             continue;
         }
