@@ -17,7 +17,7 @@
 //! which case the absence is a hard failure (the same skip-vs-panic convention
 //! the sys/cli crates use).
 
-use bwa_mem3_rs::{align_batch, AlignmentBatch, BwaIndex, MemOpts, ReadPair};
+use bwa_mem3_rs::{align_batch, AlignmentBatch, BwaIndex, MemOpts, ReadPair, RecordBody};
 use rayon::prelude::*;
 use std::io::Write;
 use std::path::Path;
@@ -93,12 +93,10 @@ fn revcomp(seq: &[u8]) -> Vec<u8> {
 /// One simulated read pair: (name, R1 bases, R2 bases).
 type Pair = (String, Vec<u8>, Vec<u8>);
 
-/// A record is mapped when the BAM FLAG's `0x4` (unmapped) bit is clear. The
-/// record is a packed BAM entry prefixed with a 4-byte block size, so the FLAG
-/// (`u16` at core offset 14) sits at byte offset 18. See `align_smoke.rs` for
-/// the full field layout.
+/// A record is mapped when the BAM FLAG's `0x4` (unmapped) bit is clear.
+/// `rec` is an owned copy of `Record::bytes`, `block_size` prefix included.
 fn is_mapped(rec: &[u8]) -> bool {
-    rec.len() >= 20 && (u16::from_le_bytes([rec[18], rec[19]]) & 0x4) == 0
+    RecordBody::new(&rec[4..]).flags() & 0x4 == 0
 }
 
 fn canonicalize(batch: &AlignmentBatch) -> Vec<(usize, Vec<u8>)> {
