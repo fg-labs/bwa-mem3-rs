@@ -35,6 +35,9 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "limits.h"
 #include "utils.h"  /* xassert: release-active invariant guard */
 #include "rescue_env.h"
+#include "simd_dispatch.h"  /* bwa3_kswv_avx2_rowpair_*, bwa3_kswv_avx512_addc_*: per-CPU kswv defaults */
+#include <mutex>
+extern int bwa_verbose;   /* declared in bwa.h; the -v 3 line of rescue_rowpair_avx2_enabled */
 
 /* Column blocking for the u8 kernels' post-row query-end recovery. The row's
  * running max is checkpointed every QE_BLK columns, so the recovery scans only
@@ -90,7 +93,8 @@ extern uint64_t prof[10][112];
  * the pad as a zero delta straight out of the score gather, with no compare and
  * no blend. X86_QPAD8 cannot do that, because pshufb masks its index to four
  * bits (16 would read entry 0), so the AVX2/AVX-512BW kernels always blend the
- * pad to `shift`; which table entry its xor reads does not matter. (The 5 the
+ * pad to `shift`; which table entry its xor (or, under the additive code, its
+ * sum; see avx2_addc_recode) reads does not matter. (The 5 the
  * x86 kernels used before collided with '-', which nst_nt4_table encoded as 5
  * before it mapped '-' to N.) */
 #define NEON_QPAD8 16
@@ -254,6 +258,12 @@ static inline void kswv_dummy_lane_bytes(uint8_t *out, int width, int nreal)
 // -----------------------------------------------------------------------------------
 #if __AVX512BW__
 
+/* The u8 cell's table index: s1 ^ s2 (xor code), or under AddC the saturating
+ * sum of the row's additive code and s2 (see kswv512_addc_recode). Reads the
+ * enclosing kernel's AddC template parameter. */
+#define KSWV_X86_U8_IDX512(S1, S2) \
+    (AddC ? _mm512_adds_epu8((S1), (S2)) : _mm512_xor_si512((S1), (S2)))
+
 /* BND is the boundary mask: bit 7 set in the reference base (rows past len1) or
  * the query base (columns past this lane's quantum) marks a padding cell whose
  * diagonal term must be zeroed. Callers pass the hoisted per-row
@@ -263,7 +273,7 @@ static inline void kswv_dummy_lane_bytes(uint8_t *out, int width, int nreal)
                            NEED_DUMMY)                                  \
     {                                                                   \
         __m512i sbt11, xor11;                                           \
-        xor11 = _mm512_xor_si512(s1, s2);                               \
+        xor11 = KSWV_X86_U8_IDX512(s1, s2);                             \
         sbt11 = _mm512_shuffle_epi8(permSft512, xor11);                 \
         /* Query-pad test; provably unselectable below jdummy, so the   \
          * cmp+blend pair is elided there. See the jdummy derivation in \
@@ -272,7 +282,7 @@ static inline void kswv_dummy_lane_bytes(uint8_t *out, int width, int nreal)
             __mmask64 cmpq = _mm512_cmpeq_epu8_mask(s2, qpad512);       \
             sbt11 = _mm512_mask_blend_epi8(cmpq, sbt11, sft512);        \
         }                                                               \
-        if (HasFreed) {                                                 \
+        if (HasFreed && !AddC) {                                        \
             /* One compare + one blend against the per-row active_frread512   \
              * target (built once per row); FREED_INACTIVE8 lanes never match \
              * any s2 value. Fewer ops than the two-blend form and, unlike the\
@@ -363,11 +373,11 @@ static inline void kswv_dummy_lane_bytes(uint8_t *out, int width, int nreal)
         if ((PADC) && Sgn) {                                            \
             m11 = (h00);                                                \
         } else {                                                        \
-        __m512i sbt11 = _mm512_shuffle_epi8(Sgn ? permS512 : permSft512, _mm512_xor_si512(s1, s2)); \
+        __m512i sbt11 = _mm512_shuffle_epi8(Sgn ? permS512 : permSft512, KSWV_X86_U8_IDX512(s1, s2)); \
         if (NEED_DUMMY)                                                 \
             sbt11 = _mm512_mask_blend_epi8(_mm512_cmpeq_epu8_mask(s2, qpad512), \
                                            sbt11, Sgn ? zero512 : sft512); \
-        if (HasFreed)                                                   \
+        if (HasFreed && !AddC)                                          \
             sbt11 = _mm512_mask_blend_epi8(                             \
                 _mm512_cmpeq_epi8_mask(s2, act), sbt11, freedval512);   \
         if (Sgn) {                                                      \
@@ -519,6 +529,74 @@ kswv::kswv(const int o_del, const int e_del, const int o_ins,
     xassert(qeBlk16 != NULL, "out of memory: qeBlk16");
 }
 
+// Additive score code for the NEON u8 freed-cell kernels. The XOR table cannot
+// express a freed cell (r ^ s2 names a whole diagonal class of cells), so those
+// kernels blend fr_val in per cell (a compare and a blend). An additive code
+// can: recode each reference byte r in {0-3, AMBR} to row[r] in 0..7 once per
+// row, and look a cell up at row[r] + s2 for every query byte s2 in {0-3, AMBQ}
+// (sums 0..15, one 16-entry table). Every other byte stays out of the table:
+// the query pad NEON_QPAD8 (16) sums to 16..23 and the 0xFF pads saturate (the
+// kernel adds with vqaddq_u8, and vqtbx1q_u8 leaves the 0xFF row pad as is), so
+// those cells score 0, as they do under the XOR code. The search places the five
+// rows depth-first so that every table slot holds one value; it ends within a
+// few thousand steps (8^5 placements at most). Codes exist for every --meth
+// 5-code matrix (C>T or G>A, single or mirrored pair, any freed value);
+// the unit test checks this. Returns false when no code exists (the
+// kernel then keeps the per-cell blend). The scores reproduced are exactly the
+// blend kernel's: temp[r ^ s2] (match / mismatch / ambig), overridden to fr_val
+// where (r, s2) is (fr_ref, fr_read) or (fr_ref2, fr_read2).
+static bool kswv_freed_add_code(int8_t w_match, int8_t w_mismatch, int8_t w_ambig,
+                         int fr_ref, int fr_read, int fr_ref2, int fr_read2,
+                         int8_t fr_val, uint8_t row[16], int8_t tbl[16])
+{
+    static const int q[5] = {0, 1, 2, 3, AMBQ};
+    int8_t sc[5][5];
+    for (int r = 0; r < 5; r++)
+        for (int y = 0; y < 5; y++) {
+            const int x = r ^ q[y];
+            int8_t v = x == 0 ? w_match : x < 4 ? w_mismatch : w_ambig;
+            if ((r == fr_ref && q[y] == fr_read) || (r == fr_ref2 && q[y] == fr_read2))
+                v = fr_val;
+            sc[r][y] = v;
+        }
+    int8_t val[16] = {0};
+    int refs[16] = {0};
+    int t[5] = {0};
+    int r = 0;
+    t[0] = -1;
+    while (r >= 0) {
+        // Remove row r's current placement (if any), then try its next code.
+        if (t[r] >= 0)
+            for (int y = 0; y < 5; y++) refs[t[r] + q[y]]--;
+        bool placed = false;
+        while (++t[r] <= 7) {
+            bool ok = true;
+            for (int y = 0; y < 5 && ok; y++) {
+                const int sl = t[r] + q[y];
+                ok = refs[sl] == 0 || val[sl] == sc[r][y];
+            }
+            if (!ok) continue;
+            for (int y = 0; y < 5; y++) {
+                const int sl = t[r] + q[y];
+                val[sl] = sc[r][y];
+                refs[sl]++;
+            }
+            placed = true;
+            break;
+        }
+        if (!placed) { t[r] = -1; r--; continue; }
+        if (r == 4) {
+            for (int k = 0; k < 16; k++) {
+                row[k] = k < 5 ? (uint8_t)t[k] : 0xFF;
+                tbl[k] = refs[k] ? val[k] : 0;
+            }
+            return true;
+        }
+        t[++r] = -1;
+    }
+    return false;
+}
+
 // Mat-aware constructor (issue 173). Delegates to the 9-arg ctor (identical
 // buffer allocation / field init), then inspects the supplied 5x5 scoring
 // matrix for the asymmetric (bisulfite OT/OB) freed cell.
@@ -624,6 +702,9 @@ kswv::kswv(const int o_del, const int e_del, const int o_ins,
             }
         }
     }
+    if (has_freed)
+        addc = kswv_freed_add_code(w_match, w_mismatch, w_ambig, fr_ref, fr_read,
+                                   fr_ref2, fr_read2, fr_val, addc_row, addc_tbl);
 }
 
 // --meth-context cpg detection (the mat-aware ctor with meth_cpg). `mat7` is a
@@ -758,16 +839,74 @@ __attribute__((unused))   // read by the NEON, AVX2 and AVX-512BW u8 kernels onl
 static bool rescue_score2_bits_enabled() { return rescue_env_on("BWA3_RESCUE_SCORE2_BITS"); }
 /* BWA3_RESCUE_ROWPAIR (default ON): sweep two target rows per column. Read by the NEON u8 and
  * i16 kernels (see the two-target-row notes after kswvBatchWrapper8) and the AVX-512BW u8 FScan
- * body (kswv512_u8_impl); 0 restores the one-row sweep. */
+ * body (kswv512_u8_impl); 0 restores the one-row sweep. The AVX2 u8 FScan body reads it through
+ * rescue_rowpair_avx2_enabled, whose default is per CPU. */
 __attribute__((unused))   // read by the NEON and AVX-512BW kernels only
 static bool rescue_rowpair_enabled() { return rescue_env_on("BWA3_RESCUE_ROWPAIR"); }
+/* The AVX2 u8 FScan body's two-row sweep (kswv256_u8_impl): BWA3_RESCUE_ROWPAIR when it is set
+ * and not empty, on any host (rescue_env_toggle: off if it starts with '0', else on, as
+ * rescue_env_on reads it), else the host default: on for AMD, and on Intel only for a reference
+ * of at least KSWV_AVX2_ROWPAIR_INTEL_MIN_LPAC bases (bwa3_kswv_avx2_rowpair_host_default: a
+ * measured win on Zen 3 and on Zen 4 at the AVX2 tier, and on Intel for hg38, but a loss on
+ * Intel for chr21). Read on every call, as rescue_rowpair_enabled is, so a test can flip it; the
+ * choice and its source are logged once at -v 3. */
+__attribute__((unused))   // read by the AVX2 u8 kernel only
+static bool rescue_rowpair_avx2_enabled()
+{
+    const char *e = rescue_env_raw("BWA3_RESCUE_ROWPAIR");
+    const bool on = rescue_env_toggle(e, bwa3_kswv_avx2_rowpair_host_default()) != 0;
+    static std::once_flag logged;
+    std::call_once(logged, [&] {
+        if (bwa_verbose >= 3)
+            fprintf(stderr, "[M::kswv256_u8] AVX2 u8 rescue two-row sweep: %s (%s)\n", on ? "on" : "off",
+                    (e && *e) ? "BWA3_RESCUE_ROWPAIR" : "host default: on for AMD, and on Intel for a large reference");
+    });
+    return on;
+}
+/* BWA3_RESCUE_ADDC (default ON): whether the NEON and AVX2 u8 kernels (kswv_u8 dispatch and
+ * kswv256_u8, so at the AVX-512BW tier also the small calls KswvSmallNarrow sends to the AVX2
+ * kernel) score a --meth matrix through the additive code (kswv_freed_add_code) instead of the
+ * xor lookup plus the freed-cell compare and blend. 0 keeps the blend: the identity scripts'
+ * reference leg sets it, so their --meth legs compare the code against the blend end to end.
+ * Read on every call, as the other toggles are, so a test can flip it. */
+__attribute__((unused))   // read by the NEON and AVX2 u8 kernels only
+static bool rescue_addc_enabled() { return rescue_env_on("BWA3_RESCUE_ADDC"); }
+/* BWA3_RESCUE_ADDC512: whether the AVX-512BW u8 kernel scores a --meth matrix through the
+ * additive code (kswv512_u8; kswv_freed_add_code) instead of the xor lookup plus the freed-cell
+ * compare and blend. Set to 1 or 0, it decides, on any host (another value is reported and the
+ * host default kept); unset, the host default, on for
+ * AMD Zen 4 and Zen 5 only (bwa3_kswv_avx512_addc_host_default; clang 19.1.7, --meth pairs at
+ * -t 16, CPU: Zen 4 -2.3% on chr21 EM-seq and -2.9% on a 5M-pair EM-seq hg38 slice, Sapphire
+ * Rapids +2.3% and +0.9%, Zen 5 neutral-or-better; see BWA3_RESCUE_ADDC512 in performance.md). The NEON and AVX2 u8 kernels read
+ * BWA3_RESCUE_ADDC instead (rescue_addc_enabled). Read on every call, as
+ * rescue_rowpair_avx2_enabled is, so a test can flip it; the choice and its source are logged
+ * once at -v 3. */
+#if defined(__AVX512BW__)
+static bool rescue_addc512_enabled()
+{
+    const char *e = rescue_env_raw("BWA3_RESCUE_ADDC512");
+    const bool on = bwa3_kswv_avx512_addc_resolve(e, bwa3_kswv_avx512_addc_host_default()) != 0;
+    static std::once_flag logged;
+    std::call_once(logged, [&] {
+        const int pin = bwa3_env_pin01_parse(e);
+        if (pin == -2)
+            fprintf(stderr, "WARNING: BWA3_RESCUE_ADDC512='%s' is not 0 or 1; ignoring it and keeping the host "
+                            "default (%s)\n", e, on ? "on" : "off");
+        if (bwa_verbose >= 3)
+            fprintf(stderr, "[M::kswv512_u8] AVX-512BW u8 --meth additive code: %s (%s)\n", on ? "on" : "off",
+                    pin >= 0 ? "BWA3_RESCUE_ADDC512" : "host default: on for AMD Zen 4 and Zen 5 only");
+    });
+    return on;
+}
+#endif
 /* BWA3_RESCUE_QE_REVSCAN and BWA3_RESCUE_PADCOLS (default ON): the lazy query-end
- * rescan's backward order and the all-pad query columns. Read by the NEON kernels
- * and the AVX-512BW u8 kernel; each one's note is in the NEON section, under its
- * name. */
-__attribute__((unused))   // read by the NEON and AVX-512BW kernels only
+ * rescan's backward order and the all-pad query columns. QE_REVSCAN is read by the
+ * NEON kernels, the AVX-512BW u8 kernel and both AVX2 kernels (avx2_lazy_qe);
+ * PADCOLS by the NEON u8 kernel and the AVX-512BW and AVX2 u8 signed-domain FScan
+ * bodies. Each one's note is in the NEON section, under its name. */
+__attribute__((unused))   // read by the NEON, AVX2 and AVX-512BW kernels only
 static bool rescue_qe_revscan_enabled() { return rescue_env_on("BWA3_RESCUE_QE_REVSCAN"); }
-__attribute__((unused))   // read by the NEON and AVX-512BW u8 kernels only
+__attribute__((unused))   // read by the NEON, AVX2 and AVX-512BW u8 kernels only
 static bool rescue_padcols_enabled() { return rescue_env_on("BWA3_RESCUE_PADCOLS"); }
 /* Whether the x86 u8 dispatchers (kswv256_u8, kswv512_u8) take the signed-domain FScan body
  * (kswv256_u8_impl): the FScan body is on (fscan: BWA3_RESCUE_FSCAN and fscan_scoring_ok),
@@ -785,7 +924,8 @@ static bool kswv_u8_signed_ok(bool fscan, int o_ins, int e_ins)
  * deletion open-plus-extend sums (o + e; the opens themselves may differ) to be
  * equal and to fit the lane (oe_max: 255 for u8, INT16_MAX for i16), and its
  * proof (point 1 at KSWV_NEON_U8_CELL_PAIR_FS) needs oe >= e for both gaps, so
- * every o and e must be non-negative (-O accepts a negative open). Anything
+ * every o and e must be non-negative (the -O parser rejects a negative open,
+ * so this guards other callers). Anything
  * else takes the original bodies; bwa's defaults and presets all qualify. */
 static inline bool fscan_scoring_ok(int o_del, int e_del, int o_ins, int e_ins, int oe_max)
 {
@@ -907,6 +1047,8 @@ void kswv::kswvBatchWrapper8(SeqPair *pairArray,
                 if (maxLen1 < sp.len1) maxLen1 = sp.len1;
                 if (maxLen2 < quant[j]) maxLen2 = quant[j];
             }
+            xassert(maxLen1 <= KSWV_MAX_LEN1, "kswv: reference window exceeds the kernel's row limit");
+            xassert(maxLen2 <= INT16_MAX, "kswv: padded query exceeds the kernel's column limit");
             neon_soa_pack16(mySeq1SoA, seq1p, len1a, len1a, maxLen1 + 1,
                             0xFF, 0xFF, /*remap4to8=*/false);
             neon_soa_pack16(mySeq2SoA, seq2p, len2a, quant, maxLen2 + 1,
@@ -967,8 +1109,9 @@ void kswv::kswvBatchWrapper8(SeqPair *pairArray,
  * BWA3_RESCUE_LAZYQE=0 restores the inline argmax. */
 static bool rescue_lazyqe_enabled() { return rescue_env_on("BWA3_RESCUE_LAZYQE"); }
 
-/* Lazy query-end rescan order (BWA3_RESCUE_QE_REVSCAN, NEON 8- and 16-bit, and
- * the AVX-512BW u8 kernel's KSWV512_U8_EPILOGUE). The
+/* Lazy query-end rescan order (BWA3_RESCUE_QE_REVSCAN, NEON 8- and 16-bit, the
+ * AVX-512BW u8 kernel's KSWV512_U8_EPILOGUE and the AVX2 8- and 16-bit kernels'
+ * avx2_lazy_qe). The
  * rescan wants, per improved lane, the first column of the row whose H equals the
  * row max, and it only scans the QE_BLK block where that lane's running max first
  * reaches it (the checkpoints are prefix maxima). The forward scan keeps a found
@@ -983,7 +1126,8 @@ static bool rescue_lazyqe_enabled() { return rescue_env_on("BWA3_RESCUE_LAZYQE")
  * rescue_qe_revscan_enabled, is with the shared toggles above. */
 
 /* BWA3_RESCUE_PADCOLS (default ON): the u8 NEON FScan bodies (and the AVX-512BW
- * u8 signed-domain FScan bodies; see jzero in kswv512_u8_impl) run the group's
+ * and AVX2 u8 signed-domain FScan bodies; see jzero in kswv512_u8_impl and
+ * kswv256_u8_impl) run the group's
  * all-pad query columns, [jzero, jsplit), with a cell that takes the diagonal as
  * m11 instead of gathering a score that is provably 0 there. See jzero in
  * kswv_neon_u8_impl; 0 leaves that range empty. */
@@ -1050,7 +1194,7 @@ static bool rescue_lazyqe_enabled() { return rescue_env_on("BWA3_RESCUE_LAZYQE")
  * byte-identical to the pre-issue-173 kernel for symmetric (non-meth) matrices. */
 int kswv::kswv_neon_u8(uint8_t seq1SoA[],
                        uint8_t seq2SoA[],
-                       int16_t nrow,
+                       int32_t nrow,
                        int16_t ncol,
                        SeqPair *p,
                        kswr_t *aln,
@@ -1071,36 +1215,46 @@ int kswv::kswv_neon_u8(uint8_t seq1SoA[],
      * runtime dispatch is a once-per-call decision, not a per-cell one. LazyQE
      * only exists for the two-row sweep, so the one-row instantiations are
      * always <..., false, false, FS> (24 bodies, not 32). */
-#define KSWV_U8_DISPATCH(HF, CG, UQ, RP, LQ, FS)                                \
-    kswv_neon_u8_impl<HF, CG, UQ, RP, LQ, FS>(seq1SoA, seq2SoA, nrow, ncol, p,  \
-                                              aln, po_ind, tid, numPairs, phase)
-#define KSWV_U8_DISPATCH_PAIR(HF, CG, UQ, FS)                                   \
-    (pair ? (lazy ? KSWV_U8_DISPATCH(HF, CG, UQ, true, true, FS)                \
-                  : KSWV_U8_DISPATCH(HF, CG, UQ, true, false, FS))              \
-          : KSWV_U8_DISPATCH(HF, CG, UQ, false, false, FS))
-#define KSWV_U8_DISPATCH_FS(HF, CG, UQ)                                         \
-    (fscan ? KSWV_U8_DISPATCH_PAIR(HF, CG, UQ, true)                            \
-           : KSWV_U8_DISPATCH_PAIR(HF, CG, UQ, false))
-    /* Cpg (--meth-context cpg) is a HasFreed arm only. */
+#define KSWV_U8_DISPATCH(HF, CG, AC, UQ, RP, LQ, FS)                            \
+    kswv_neon_u8_impl<HF, CG, AC, UQ, RP, LQ, FS>(seq1SoA, seq2SoA, nrow, ncol, \
+                                                  p, aln, po_ind, tid, numPairs, phase)
+#define KSWV_U8_DISPATCH_PAIR(HF, CG, AC, UQ, FS)                               \
+    (pair ? (lazy ? KSWV_U8_DISPATCH(HF, CG, AC, UQ, true, true, FS)            \
+                  : KSWV_U8_DISPATCH(HF, CG, AC, UQ, true, false, FS))          \
+          : KSWV_U8_DISPATCH(HF, CG, AC, UQ, false, false, FS))
+#define KSWV_U8_DISPATCH_FS(HF, CG, AC, UQ)                                     \
+    (fscan ? KSWV_U8_DISPATCH_PAIR(HF, CG, AC, UQ, true)                        \
+           : KSWV_U8_DISPATCH_PAIR(HF, CG, AC, UQ, false))
+    /* Cpg (--meth-context cpg) is a HasFreed arm only, and keeps the blend:
+     * its seven reference codes have no additive code. */
     if (has_freed && cpg) {
-        if (usq)  return KSWV_U8_DISPATCH_FS(true, true, true);
-        else      return KSWV_U8_DISPATCH_FS(true, true, false);
+        if (usq)  return KSWV_U8_DISPATCH_FS(true, true, false, true);
+        else      return KSWV_U8_DISPATCH_FS(true, true, false, false);
+    }
+    /* AddC: one add and one lookup per cell instead of the XOR lookup plus
+     * the freed-cell compare and blend (see kswv_freed_add_code). */
+    if (has_freed && addc && rescue_addc_enabled()) {
+        if (usq)  return KSWV_U8_DISPATCH_FS(true, false, true, true);
+        else      return KSWV_U8_DISPATCH_FS(true, false, true, false);
     }
     if (has_freed) {
-        if (usq)  return KSWV_U8_DISPATCH_FS(true, false, true);
-        else      return KSWV_U8_DISPATCH_FS(true, false, false);
+        if (usq)  return KSWV_U8_DISPATCH_FS(true, false, false, true);
+        else      return KSWV_U8_DISPATCH_FS(true, false, false, false);
     }
-    if (usq)  return KSWV_U8_DISPATCH_FS(false, false, true);
-    else      return KSWV_U8_DISPATCH_FS(false, false, false);
+    if (usq)  return KSWV_U8_DISPATCH_FS(false, false, false, true);
+    else      return KSWV_U8_DISPATCH_FS(false, false, false, false);
 #undef KSWV_U8_DISPATCH_FS
 #undef KSWV_U8_DISPATCH_PAIR
 #undef KSWV_U8_DISPATCH
 }
 
-template<bool HasFreed, bool Cpg, bool USQADD, bool RowPair, bool LazyQE, bool FScan>
+/* The u8 cell's table index: s1 ^ s2 (XOR code), or under AddC the
+ * saturating sum of the row's additive code and s2 (see kswv_freed_add_code). */
+#define KSWV_U8_IDX(S1, S2) (AddC ? vqaddq_u8((S1), (S2)) : veorq_u8((S1), (S2)))
+template<bool HasFreed, bool Cpg, bool AddC, bool USQADD, bool RowPair, bool LazyQE, bool FScan>
 int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
                             uint8_t seq2SoA[],
-                            int16_t nrow,
+                            int32_t nrow,
                             int16_t ncol,
                             SeqPair *p,
                             kswr_t *aln,
@@ -1144,6 +1298,11 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
     temp[4] = temp[5] = temp[6] = temp[7] = this->w_ambig;
     temp[8] = temp[9] = temp[10] = temp[11] = this->w_ambig;
     temp[12] = this->w_ambig;
+    /* AddC: the additive code's table (see kswv_freed_add_code), indexed by
+     * addc_row[s1] + s2 instead of s1 ^ s2; it already holds fr_val in the
+     * freed cells, so no per-cell blend runs. */
+    if (AddC)
+        for (int i = 0; i < 16; i++) temp[i] = this->addc_tbl[i];
 
     /* USQADD: the table holds the SIGNED deltas themselves and there is no bias
      * (the single vsqaddq_u8 is clamp(h + delta, 0, 255) directly, the exact
@@ -1163,6 +1322,10 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
     kswv_u8_saturation_guard(p, this->g_qmax, shift);
 
     uint8x16_t permSft = vld1q_u8((const uint8_t*)temp);
+    /* AddC: the per-row reference recode, applied with vqtbx1q_u8 so the 0xFF
+     * row pad passes through unchanged. */
+    const uint8x16_t addc_row_vec = vld1q_u8(this->addc_row);
+    (void) addc_row_vec;
     uint8x16_t sft_vec = vdupq_n_u8(shift);
 
     uint16_t minsc_msk_a = 0x0000, endsc_msk_a = 0x0000;
@@ -1379,7 +1542,7 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
         const uint8x16_t __imax = (EPI_IMAX);                                   \
         uint8_t *const __bmax = (EPI_BLOCKMAX);                                 \
         const uint8_t *const __hbase = (EPI_HBASE);                             \
-        int16x8_t i_vec = vdupq_n_s16(__row);                                   \
+        int16x8_t i_vec = vdupq_n_s16((int16_t)__row);   /* row mod 2^16 */     \
         /* Close the final (possibly partial) block for the lazy scan; the      \
          * inline-argmax path neither fills the checkpoints nor scans them. */  \
         if (!(EPI_INLINE_QE))                                                    \
@@ -1469,7 +1632,7 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
 
     /* Two-target-row cell: rows i and i+1 at column j in one body. Row i's
      * diagonal is H0[j] (= H(i-1,j-1)); row i+1's diagonal is row i's H at the
-     * PREVIOUS column, passed in via DIN, and its vertical carry is row i's f21_0,
+     * PREVIOUS column, carried in d1, and its vertical carry is row i's f21_0,
      * handed over in a register. Only row i+1's H and F reach memory (row i's are
      * consumed entirely by row i+1), so the pair costs five memory ops for two
      * cells. Arithmetic is cell-for-cell identical to KSWV_NEON_U8_CELL. The
@@ -1479,8 +1642,8 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
      * QE_BLK for a post-row rescan; or inline, tracking the argmax column per
      * row (j_v, strict-greater blend). BND0/BND1 are the per-row boundary masks;
      * APPLY_BND/NEED_DUMMY fold at compile time like the one-row macro.
-     * Persistent per-sweep regs: imax0/1, e11_0/1, d1/d1b (+ col0/1, j_v inline). */
-#define KSWV_NEON_U8_CELL_PAIR(APPLY_BND, BND0, BND1, NEED_DUMMY, DIN, DOUT)     \
+     * Persistent per-sweep regs: imax0/1, e11_0/1, d1 (+ col0/1, j_v inline). */
+#define KSWV_NEON_U8_CELL_PAIR(APPLY_BND, BND0, BND1, NEED_DUMMY)               \
         {                                                                       \
             uint8x16_t s2 = vld1q_u8(seq2SoA + j * SIMD_WIDTH8);                 \
             uint8x16_t f11 = vld1q_u8(F + (j + 1) * SIMD_WIDTH8);                \
@@ -1488,10 +1651,10 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
             uint8x16_t cmpq;                                                     \
             if (NEED_DUMMY && !USQADD) cmpq = vceqq_u8(s2, qpad_vec);            \
             /* ---- Row i (diagonal H0[j]) ---- */                              \
-            uint8x16_t sbt0 = vqtbl1q_u8(permSft, veorq_u8(s1_0, s2));           \
+            uint8x16_t sbt0 = vqtbl1q_u8(permSft, KSWV_U8_IDX(s1_0, s2));           \
             if (NEED_DUMMY && !USQADD)                                           \
                 sbt0 = vbslq_u8(cmpq, sft_vec, sbt0);                            \
-            if (HasFreed)                                                        \
+            if (HasFreed && !AddC)                                               \
                 sbt0 = vbslq_u8(vceqq_u8(s2, active_frread_0), freedval_vec, sbt0); \
             uint8x16_t m11_0;                                                    \
             if (USQADD) {                                                        \
@@ -1514,18 +1677,18 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
                              vqsubq_u8(e11_0, e_ins_vec));                       \
             uint8x16_t f21_0 = vmaxq_u8(vqsubq_u8(hme0, oe_del_vec),             \
                                         vqsubq_u8(f11, e_del_vec));              \
-            /* ---- Row i+1 (diagonal DIN = row i's prev-col H; vcarry f21_0) -- */ \
-            uint8x16_t sbt1 = vqtbl1q_u8(permSft, veorq_u8(s1_1, s2));           \
+            /* ---- Row i+1 (diagonal d1 = row i's prev-col H; vcarry f21_0) -- */  \
+            uint8x16_t sbt1 = vqtbl1q_u8(permSft, KSWV_U8_IDX(s1_1, s2));           \
             if (NEED_DUMMY && !USQADD)                                           \
                 sbt1 = vbslq_u8(cmpq, sft_vec, sbt1);                            \
-            if (HasFreed)                                                        \
+            if (HasFreed && !AddC)                                               \
                 sbt1 = vbslq_u8(vceqq_u8(s2, active_frread_1), freedval_vec, sbt1); \
             uint8x16_t m11_1;                                                    \
             if (USQADD) {                                                        \
-                m11_1 = NEON_SQADD_U8((DIN), sbt1);                              \
+                m11_1 = NEON_SQADD_U8(d1, sbt1);                                 \
                 if (APPLY_BND) m11_1 = vbslq_u8((BND1), zero_vec, m11_1);        \
             } else {                                                            \
-                m11_1 = vqaddq_u8((DIN), sbt1);                                  \
+                m11_1 = vqaddq_u8(d1, sbt1);                                     \
                 if (APPLY_BND) m11_1 = vbslq_u8((BND1), zero_vec, m11_1);        \
                 m11_1 = vqsubq_u8(m11_1, sft_vec);                              \
             }                                                                   \
@@ -1540,7 +1703,7 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
                                         vqsubq_u8(f21_0, e_del_vec));            \
             vst1q_u8(H1 + (j + 1) * SIMD_WIDTH8, h11_1);                         \
             vst1q_u8(F + (j + 1) * SIMD_WIDTH8, f21_1);                          \
-            (DOUT) = h11_0;                                                      \
+            d1 = h11_0;                                                          \
             if (!LazyQE) j_v = vaddq_u8(j_v, one_vec);                           \
         }
 
@@ -1605,10 +1768,10 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
                 /* [jzero, jsplit): the score is 0 in every lane (see jzero). */ \
                 M = (DIAG);                                                     \
             } else {                                                            \
-                uint8x16_t sbt_ = vqtbl1q_u8(permSft, veorq_u8((S1), s2));       \
+                uint8x16_t sbt_ = vqtbl1q_u8(permSft, KSWV_U8_IDX((S1), s2));       \
                 if (NEED_DUMMY && !USQADD)                                       \
                     sbt_ = vbslq_u8(cmpq, sft_vec, sbt_);                        \
-                if (HasFreed)                                                    \
+                if (HasFreed && !AddC)                                           \
                     sbt_ = vbslq_u8(vceqq_u8(s2, (AFR)), freedval_vec, sbt_);    \
                 if (USQADD) {                                                    \
                     M = NEON_SQADD_U8((DIAG), sbt_);                             \
@@ -1622,7 +1785,7 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
     /* The pipelined sweep (KSWV_U8_SKEW below, the default outside Apple
      * builds) computes this cell split across its stages; a change here must
      * be made there too. */
-#define KSWV_NEON_U8_CELL_PAIR_FS(APPLY_BND, BND0, BND1, NEED_DUMMY, COLBND, ZERO, DIN, DOUT) \
+#define KSWV_NEON_U8_CELL_PAIR_FS(APPLY_BND, BND0, BND1, NEED_DUMMY, COLBND, ZERO) \
         {                                                                       \
             uint8x16_t s2 = vld1q_u8(seq2SoA + j * SIMD_WIDTH8);                 \
             uint8x16_t f11 = vld1q_u8(F + (j + 1) * SIMD_WIDTH8);                \
@@ -1644,9 +1807,9 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
             else col0 = vbslq_u8(vcgtq_u8(g0_, imax0), j_v, col0);               \
             imax0 = vmaxq_u8(imax0, g0_);                                        \
             e11_0 = vmaxq_u8(t0_, vqsubq_u8(e11_0, e_ins_vec));                  \
-            /* ---- Row i+1 (diagonal DIN, vertical carry f0_) ---- */           \
+            /* ---- Row i+1 (diagonal d1, vertical carry f0_) ---- */            \
             uint8x16_t m1_;                                                      \
-            KSWV_U8_FS_M11(m1_, (DIN), s1_1, active_frread_1, APPLY_BND, BND1, NEED_DUMMY, ZERO) \
+            KSWV_U8_FS_M11(m1_, d1, s1_1, active_frread_1, APPLY_BND, BND1, NEED_DUMMY, ZERO)    \
             const uint8x16_t g1_ = vmaxq_u8(m1_, f0_);                           \
             const uint8x16_t t1_ = vqsubq_u8(g1_, oe_vec);                       \
             vst1q_u8(F + (j + 1) * SIMD_WIDTH8,                                  \
@@ -1656,7 +1819,7 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
             imax1 = vmaxq_u8(imax1, g1_);                                        \
             e11_1 = vmaxq_u8(t1_, vqsubq_u8(e11_1, e_ins_vec));                  \
             vst1q_u8(H1 + (j + 1) * SIMD_WIDTH8, h1_);                           \
-            (DOUT) = h0_;                                                        \
+            d1 = h0_;                                                            \
             if (!LazyQE) j_v = vaddq_u8(j_v, one_vec);                           \
         }
 
@@ -1676,54 +1839,15 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
             for (; j < jend_; j++) BODY                                         \
             if ((j % QE_BLK) == 0) { CKPT }                                     \
         }
-    /* Two-column unrolled twin of KSWV_U8_BLOCKS for the two-row body. The
-     * row-i diagonal hand-off alternates between d1 and d1b, so the loop-
-     * carried value never needs a register copy (with a single carried d1 the
-     * compiler emitted one `mov` per column to rotate it). An odd tail column
-     * -- only a partial block or the biased body's jdummy can produce one --
-     * runs once and copies d1b back so d1 holds the latest value when the
-     * next range starts.
-     *
-     * Gated on __APPLE__ (Apple silicon): +1 to +3.5% on the isolated kernel
-     * there, but -0.3 to -0.6% on Neoverse V2, where the scalar address
-     * arithmetic the unroll trades for the `mov` costs more. We test __APPLE__,
-     * not APPLE_SILICON: simd_compat.h defines APPLE_SILICON on every aarch64
-     * target (it is the codebase-wide NEON synonym), so gating on it would pull
-     * the unroll onto Graviton too; __APPLE__ is Apple-only. Non-Apple builds
-     * alias this to the rolled loop with d1 as both diagonal registers, i.e.
-     * the original code. */
-#if defined(__APPLE__)
-#define KSWV_U8_BLOCKS2_DRIVE(hi, CKPT, CELL, ...)                              \
-        for (; j < (hi); ) {                                                    \
-            const int jnb_ = ((j / QE_BLK) + 1) * QE_BLK;                       \
-            const int jend_ = jnb_ < (hi) ? jnb_ : (hi);                        \
-            for (; j + 1 < jend_; ) {                                           \
-                CELL(__VA_ARGS__, d1, d1b)                                      \
-                j++;                                                            \
-                CELL(__VA_ARGS__, d1b, d1)                                      \
-                j++;                                                            \
-            }                                                                   \
-            if (j < jend_) {                                                    \
-                CELL(__VA_ARGS__, d1, d1b)                                      \
-                j++;                                                            \
-                d1 = d1b;                                                       \
-            }                                                                   \
-            if ((j % QE_BLK) == 0) { CKPT }                                     \
-        }
-#else
-#define KSWV_U8_BLOCKS2_DRIVE(hi, CKPT, CELL, ...)                              \
-        KSWV_U8_BLOCKS(hi, CKPT, CELL(__VA_ARGS__, d1, d1))
-#endif
-    /* The two-row drivers for the original cell and the FScan cell: one loop
-     * shape (above), the cell macro and its arguments passed through. */
+    /* The two-row drivers for the original cell and the FScan cell: the
+     * rolled block loop above, with row i+1's diagonal carried in d1. */
 #define KSWV_U8_BLOCKS2(hi, CKPT, APPLY_BND, BND0, BND1, NEED_DUMMY)            \
-        KSWV_U8_BLOCKS2_DRIVE(hi, CKPT, KSWV_NEON_U8_CELL_PAIR,                 \
-                              APPLY_BND, BND0, BND1, NEED_DUMMY)
+        KSWV_U8_BLOCKS(hi, CKPT, KSWV_NEON_U8_CELL_PAIR(APPLY_BND, BND0, BND1, NEED_DUMMY))
 #define KSWV_U8_BLOCKS2_FS(hi, CKPT, APPLY_BND, BND0, BND1, NEED_DUMMY, COLBND, ZERO) \
-        KSWV_U8_BLOCKS2_DRIVE(hi, CKPT, KSWV_NEON_U8_CELL_PAIR_FS,              \
-                              APPLY_BND, BND0, BND1, NEED_DUMMY, COLBND, ZERO)
+        KSWV_U8_BLOCKS(hi, CKPT, KSWV_NEON_U8_CELL_PAIR_FS(APPLY_BND, BND0, BND1, \
+                                                           NEED_DUMMY, COLBND, ZERO))
     /* KSWV_U8_FS_SKEW selects the pipelined sweep below: on by default outside
-     * Apple builds (which keep the two-column unrolled driver above), and
+     * Apple builds (which run the rolled KSWV_U8_BLOCKS2_FS above), and
      * settable either way (-DKSWV_U8_FS_SKEW=0 / =1), e.g. to run it on a Mac. */
 #ifndef KSWV_U8_FS_SKEW
 #if defined(__APPLE__)
@@ -1775,9 +1899,9 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
             if (ZERO) {                                                                     \
                 SB1 = zero_vec;   /* unread: SK_FIN takes row i+1's diagonal as is */       \
             } else {                                                                        \
-                SB1 = vqtbl1q_u8(permSft, veorq_u8(s1_1, s2));                              \
+                SB1 = vqtbl1q_u8(permSft, KSWV_U8_IDX(s1_1, s2));                              \
                 if (NEED_DUMMY && !USQADD) SB1 = vbslq_u8(cmpq, sft_vec, SB1);              \
-                if (HasFreed) SB1 = vbslq_u8(vceqq_u8(s2, active_frread_1), freedval_vec, SB1); \
+                if (HasFreed && !AddC) SB1 = vbslq_u8(vceqq_u8(s2, active_frread_1), freedval_vec, SB1); \
             }                                                                               \
         }
 #define KSWV_U8_SK_S2(M0, F11, FD, G0, T0, F0) \
@@ -1879,22 +2003,22 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
              * cells score the decoded base codes (kswv_cpg_decode_u8). */
             const uint8x16_t s1r_0 = vld1q_u8(seq1SoA + (i + 0) * SIMD_WIDTH8);
             const uint8x16_t s1r_1 = vld1q_u8(seq1SoA + (i + 1) * SIMD_WIDTH8);
-            uint8x16_t s1_0 = Cpg ? kswv_cpg_decode_u8(s1r_0) : s1r_0;
-            uint8x16_t s1_1 = Cpg ? kswv_cpg_decode_u8(s1r_1) : s1r_1;
+            /* AddC: the rows' additive codes (see kswv_freed_add_code). */
+            uint8x16_t s1_0 = Cpg ? kswv_cpg_decode_u8(s1r_0)
+                            : AddC ? vqtbx1q_u8(s1r_0, addc_row_vec, s1r_0) : s1r_0;
+            uint8x16_t s1_1 = Cpg ? kswv_cpg_decode_u8(s1r_1)
+                            : AddC ? vqtbx1q_u8(s1r_1, addc_row_vec, s1r_1) : s1r_1;
             uint8x16_t imax0 = zero_vec, imax1 = zero_vec;
             /* Inline-argmax state (only touched when !LazyQE). */
             uint8x16_t col0 = zero_vec, col1 = zero_vec;
             uint8x16_t e11_0 = zero_vec, e11_1 = zero_vec;
             uint8x16_t d1 = zero_vec, j_v = zero_vec;
-#if defined(__APPLE__)
-            uint8x16_t d1b = zero_vec;   /* alternate diagonal register, KSWV_U8_BLOCKS2 */
-#endif
 
             /* Freed-cell override built once per row for BOTH rows of the pair
              * (s1 differs between them); see the one-row body below for the
              * fold into a single per-lane active_frread. */
             uint8x16_t freedval_vec, active_frread_0, active_frread_1;
-            if (HasFreed) {
+            if (HasFreed && !AddC) {
                 freedval_vec = vdupq_n_u8((uint8_t)(fr_val + (USQADD ? 0 : (int)shift)));
                 /* Cpg: the cell is freed only on a row whose raw byte is the
                  * label fr_ref + 4 (fr_ref2 == fr_ref there). */
@@ -1979,7 +2103,8 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
         int j;
 
         const uint8x16_t s1r = vld1q_u8(seq1SoA + (i + 0) * SIMD_WIDTH8);
-        s1 = Cpg ? kswv_cpg_decode_u8(s1r) : s1r;   /* Cpg: see the pair body */
+        s1 = Cpg ? kswv_cpg_decode_u8(s1r)          /* Cpg: see the pair body */
+           : AddC ? vqtbx1q_u8(s1r, addc_row_vec, s1r) : s1r;
         h10 = zero_vec;
         imax_vec = zero_vec;
 
@@ -2008,7 +2133,7 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
          * compares, two ands, an orr, and a blend). Both cells of the pair score
          * the same fr_val, so one freedval_vec covers the fold. */
         uint8x16_t freedval_vec, active_frread;
-        if (HasFreed) {
+        if (HasFreed && !AddC) {
             /* USQADD: signed delta fr_val (no +shift bias). */
             freedval_vec = vdupq_n_u8((uint8_t)(fr_val + (USQADD ? 0 : (int)shift)));
             /* Cpg: the raw byte against the label fr_ref + 4 (see the pair body). */
@@ -2039,7 +2164,7 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
             f11 = vld1q_u8(F + (j + 1) * SIMD_WIDTH8);                          \
                                                                                 \
             /* Core Smith-Waterman computation using NEON */                    \
-            uint8x16_t xor_val = veorq_u8(s1, s2);                              \
+            uint8x16_t xor_val = KSWV_U8_IDX(s1, s2);                              \
             uint8x16_t sbt = vqtbl1q_u8(permSft, xor_val);                      \
                                                                                 \
             /* Query-tail pad (NEON_QPAD8). In the USQADD body the gather      \
@@ -2057,7 +2182,7 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
              * One compare + one blend; FREED_INACTIVE8 lanes never match any  \
              * s2 value (0-3/8/16 or the 0xFF pad), so they blend through       \
              * unchanged. */                                                    \
-            if (HasFreed) {                                                     \
+            if (HasFreed && !AddC) {                                            \
                 sbt = vbslq_u8(vceqq_u8(s2, active_frread), freedval_vec, sbt); \
             }                                                                   \
                                                                                 \
@@ -2174,6 +2299,7 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
 #undef KSWV_NEON_U8_CELL_PAIR
 #undef KSWV_NEON_U8_CELL_PAIR_FS
 #undef KSWV_U8_FS_M11
+#undef KSWV_U8_IDX
 #undef KSWV_U8_BLOCKS2_FS
 #if KSWV_U8_FS_SKEW
 #undef KSWV_U8_SKEW
@@ -2183,7 +2309,6 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
 #undef KSWV_U8_SK_UNROLL2
 #endif
 #undef KSWV_U8_BLOCKS2
-#undef KSWV_U8_BLOCKS2_DRIVE
 #undef KSWV_U8_CKPT_ONE
 #undef KSWV_U8_CKPT_PAIR
 #undef KSWV_U8_BLOCKS
@@ -2206,11 +2331,12 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
     vst1q_s16(te1, te_vec_lo);       // pairs 0-7
     vst1q_s16(te1 + 8, te_vec_hi);   // pairs 8-15
     vst1q_u8(qe, qe_vec);
+    int te[SIMD_WIDTH8];   /* the te lanes as rows, up to 65534 */
+    for (int l = 0; l < SIMD_WIDTH8; l++) te[l] = kswv_te_row(te1[l]);
 
     int live = 0;
     for (int l = 0; l < SIMD_WIDTH8 && (po_ind + l) < numPairs; l++) {
         int ind = po_ind + l;
-        int16_t *te = te1;
 #if !MAINY
         ind = p[l].regid;
         if (phase) {
@@ -2266,12 +2392,12 @@ int kswv::kswv_neon_u8_impl(uint8_t seq1SoA[],
         kswv_score2_none(p, aln, po_ind, numPairs, SIMD_WIDTH8);
         return 1;
     }
-    int16_t low[SIMD_WIDTH8]  __attribute__((aligned(64)));
-    int16_t high[SIMD_WIDTH8] __attribute__((aligned(64)));
+    int low[SIMD_WIDTH8]  __attribute__((aligned(64)));
+    int high[SIMD_WIDTH8] __attribute__((aligned(64)));
     for (int j = 0; j < SIMD_WIDTH8; j++) {
         int val = (score[j] + qmax - 1) / qmax;
-        low[j]  = te1[j] - val;
-        high[j] = te1[j] + val;
+        low[j]  = te[j] - val;
+        high[j] = te[j] + val;
     }
 
     /* rowMax entries produced: i == limit on normal completion, and
@@ -2402,6 +2528,8 @@ void kswv::kswvBatchWrapper16(SeqPair *pairArray,
                 if (maxLen1 < sp.len1) maxLen1 = sp.len1;
                 if (maxLen2 < quant[j]) maxLen2 = quant[j];
             }
+            xassert(maxLen1 <= KSWV_MAX_LEN1, "kswv: reference window exceeds the kernel's row limit");
+            xassert(maxLen2 <= INT16_MAX, "kswv: padded query exceeds the kernel's column limit");
             neon_soa_pack8_u16(mySeq1SoA, seq1p, len1a, len1a, maxLen1 + 1,
                                0xFFFF, 0xFFFF, AMBR16);
             neon_soa_pack8_u16(mySeq2SoA, seq2p, len2a, quant, maxLen2 + 1,
@@ -2427,7 +2555,7 @@ void kswv::kswvBatchWrapper16(SeqPair *pairArray,
  * no biased/USQADD split here: int16 has no bias). */
 int kswv::kswv_neon_16(int16_t seq1SoA[],
                        int16_t seq2SoA[],
-                       int16_t nrow,
+                       int32_t nrow,
                        int16_t ncol,
                        SeqPair *p,
                        kswr_t *aln,
@@ -2461,7 +2589,7 @@ int kswv::kswv_neon_16(int16_t seq1SoA[],
 template<bool HasFreed, bool Cpg, bool RowPair, bool LazyQE, bool FScan>
 int kswv::kswv_neon_16_impl(int16_t seq1SoA[],
                             int16_t seq2SoA[],
-                            int16_t nrow,
+                            int32_t nrow,
                             int16_t ncol,
                             SeqPair *p,
                             kswr_t *aln,
@@ -2821,54 +2949,11 @@ int kswv::kswv_neon_16_impl(int16_t seq1SoA[],
             for (; j < jend_; j++) BODY                                         \
             if ((j % QE_BLK) == 0) { CKPT }                                     \
         }
-    /* Two-column unrolled twin for the two-row body (see KSWV_U8_BLOCKS2);
-     * gated on __APPLE__ (Apple silicon), the rolled loop elsewhere. See
-     * KSWV_U8_BLOCKS2 for why __APPLE__ and not APPLE_SILICON. */
-#if defined(__APPLE__)
+    /* The two-row drivers (original and FScan cell): the rolled block loop. */
 #define KSWV_16_BLOCKS2(hi, CKPT, APPLY_BND, BND0, BND1)                        \
-        for (; j < (hi); ) {                                                    \
-            const int jnb_ = ((j / QE_BLK) + 1) * QE_BLK;                       \
-            const int jend_ = jnb_ < (hi) ? jnb_ : (hi);                        \
-            for (; j + 1 < jend_; ) {                                           \
-                KSWV_NEON_16_CELL_PAIR(APPLY_BND, BND0, BND1, d1, d1b)          \
-                j++;                                                            \
-                KSWV_NEON_16_CELL_PAIR(APPLY_BND, BND0, BND1, d1b, d1)          \
-                j++;                                                            \
-            }                                                                   \
-            if (j < jend_) {                                                    \
-                KSWV_NEON_16_CELL_PAIR(APPLY_BND, BND0, BND1, d1, d1b)          \
-                j++;                                                            \
-                d1 = d1b;                                                       \
-            }                                                                   \
-            if ((j % QE_BLK) == 0) { CKPT }                                     \
-        }
-#else
-#define KSWV_16_BLOCKS2(hi, CKPT, APPLY_BND, BND0, BND1)                        \
-        KSWV_16_BLOCKS(hi, CKPT, KSWV_NEON_16_CELL_PAIR(APPLY_BND, BND0, BND1, d1, d1))
-#endif
-    /* FScan twin of KSWV_16_BLOCKS2, same platform split and reasons. */
-#if defined(__APPLE__)
+        KSWV_16_BLOCKS(hi, CKPT, KSWV_NEON_16_CELL_PAIR(APPLY_BND, BND0, BND1))
 #define KSWV_16_BLOCKS2_FS(hi, CKPT, APPLY_BND)                                 \
-        for (; j < (hi); ) {                                                    \
-            const int jnb_ = ((j / QE_BLK) + 1) * QE_BLK;                       \
-            const int jend_ = jnb_ < (hi) ? jnb_ : (hi);                        \
-            for (; j + 1 < jend_; ) {                                           \
-                KSWV_NEON_16_CELL_PAIR_FS(APPLY_BND, d1, d1b)                   \
-                j++;                                                            \
-                KSWV_NEON_16_CELL_PAIR_FS(APPLY_BND, d1b, d1)                   \
-                j++;                                                            \
-            }                                                                   \
-            if (j < jend_) {                                                    \
-                KSWV_NEON_16_CELL_PAIR_FS(APPLY_BND, d1, d1b)                   \
-                j++;                                                            \
-                d1 = d1b;                                                       \
-            }                                                                   \
-            if ((j % QE_BLK) == 0) { CKPT }                                     \
-        }
-#else
-#define KSWV_16_BLOCKS2_FS(hi, CKPT, APPLY_BND)                                 \
-        KSWV_16_BLOCKS(hi, CKPT, KSWV_NEON_16_CELL_PAIR_FS(APPLY_BND, d1, d1))
-#endif
+        KSWV_16_BLOCKS(hi, CKPT, KSWV_NEON_16_CELL_PAIR_FS(APPLY_BND))
 #define KSWV_16_CKPT_PAIR                                                       \
         if (LazyQE) {                                                           \
             vst1q_s16(blockMax  + (j / QE_BLK - 1) * SIMD_WIDTH16, imax0);      \
@@ -2879,11 +2964,11 @@ int kswv::kswv_neon_16_impl(int16_t seq1SoA[],
 
     /* Two-target-row cell: rows i and i+1 at column j in one body; the int16
      * twin of KSWV_NEON_U8_CELL_PAIR. Row i's diagonal is H0[j]; row i+1's is
-     * row i's previous-column H (passed in via DIN) and its vertical carry is
+     * row i's previous-column H (carried in d1) and its vertical carry is
      * row i's f21_0 (register). LazyQE writes row i's H back into the dead
      * diagonal slot H0[j] for the post-row rescan and checkpoints both rows'
      * running maxima; otherwise the argmax column is tracked inline (l_vec). */
-#define KSWV_NEON_16_CELL_PAIR(APPLY_BND, BND0, BND1, DIN, DOUT)                \
+#define KSWV_NEON_16_CELL_PAIR(APPLY_BND, BND0, BND1)                          \
     {                                                                           \
         int16x8_t s2  = vld1q_s16(seq2SoA + j * SIMD_WIDTH16);                  \
         int16x8_t f11 = vld1q_s16(F + (j + 1) * SIMD_WIDTH16);                  \
@@ -2902,10 +2987,10 @@ int kswv::kswv_neon_16_impl(int16_t seq1SoA[],
         e11_0 = vmaxq_s16(vsubq_s16(mf0, oe_ins_vec), vsubq_s16(e11_0, e_ins_vec)); \
         int16x8_t f21_0 = vmaxq_s16(vsubq_s16(me0, oe_del_vec),                 \
                                     vsubq_s16(f11, e_del_vec));                 \
-        /* ---- Row i+1 (diagonal DIN = row i's prev-col H; vcarry f21_0) -- */ \
+        /* ---- Row i+1 (diagonal d1 = row i's prev-col H; vcarry f21_0) -- */  \
         int16x8_t sbt1;                                                         \
         KSWV16_SBT(s1_1, s2, sbt1, active_frread_1);                            \
-        int16x8_t m11_1 = vaddq_s16((DIN), sbt1);                               \
+        int16x8_t m11_1 = vaddq_s16(d1, sbt1);                                  \
         if (APPLY_BND) m11_1 = KSWV16_ZERO_BND(m11_1, (BND1));                  \
         int16x8_t me1  = vmaxq_s16(vmaxq_s16(m11_1, e11_1), zero_vec);          \
         int16x8_t h11_1 = vmaxq_s16(me1, f21_0);                                \
@@ -2917,14 +3002,14 @@ int kswv::kswv_neon_16_impl(int16_t seq1SoA[],
                                     vsubq_s16(f21_0, e_del_vec));               \
         vst1q_s16(H1 + (j + 1) * SIMD_WIDTH16, h11_1);                          \
         vst1q_s16(F  + (j + 1) * SIMD_WIDTH16, f21_1);                          \
-        (DOUT) = h11_0;                                                         \
+        d1 = h11_0;                                                             \
         if (!LazyQE) l_vec = vaddq_s16(l_vec, one_vec);                         \
     }
 
     /* FScan twin of KSWV_NEON_16_CELL_PAIR (see KSWV_NEON_16_CELL_FS). Only
      * the query half of the boundary mask survives, built once per column for
      * both rows when APPLY_BND. */
-#define KSWV_NEON_16_CELL_PAIR_FS(APPLY_BND, DIN, DOUT)                         \
+#define KSWV_NEON_16_CELL_PAIR_FS(APPLY_BND)                                   \
     {                                                                           \
         int16x8_t s2  = vld1q_s16(seq2SoA + j * SIMD_WIDTH16);                  \
         int16x8_t f11 = vld1q_s16(F + (j + 1) * SIMD_WIDTH16);                  \
@@ -2945,10 +3030,10 @@ int kswv::kswv_neon_16_impl(int16_t seq1SoA[],
         else col0 = vbslq_s16(vcgtq_s16(g0_, imax0), l_vec, col0);              \
         imax0 = vmaxq_s16(imax0, g0_);                                          \
         e11_0 = vmaxq_s16(t0_, vsubq_s16(e11_0, e_ins_vec));                    \
-        /* ---- Row i+1 (diagonal DIN, vertical carry f0_) ---- */              \
+        /* ---- Row i+1 (diagonal d1, vertical carry f0_) ---- */               \
         int16x8_t sbt1;                                                         \
         KSWV16_SBT(s1_1, s2, sbt1, active_frread_1);                            \
-        int16x8_t m1_ = vaddq_s16((DIN), sbt1);                                 \
+        int16x8_t m1_ = vaddq_s16(d1, sbt1);                                    \
         if (APPLY_BND) m1_ = KSWV16_ZERO_BND(m1_, cb_);                         \
         const int16x8_t g1_ = vmaxq_s16(vmaxq_s16(m1_, f0_), zero_vec);         \
         const int16x8_t t1_ = vsubq_s16(g1_, oe_vec);                           \
@@ -2959,7 +3044,7 @@ int kswv::kswv_neon_16_impl(int16_t seq1SoA[],
         imax1 = vmaxq_s16(imax1, g1_);                                          \
         e11_1 = vmaxq_s16(t1_, vsubq_s16(e11_1, e_ins_vec));                    \
         vst1q_s16(H1 + (j + 1) * SIMD_WIDTH16, h1_);                            \
-        (DOUT) = h0_;                                                           \
+        d1 = h0_;                                                               \
         if (!LazyQE) l_vec = vaddq_s16(l_vec, one_vec);                         \
     }
 
@@ -2980,9 +3065,6 @@ int kswv::kswv_neon_16_impl(int16_t seq1SoA[],
             int16x8_t col0 = zero_vec, col1 = zero_vec;
             int16x8_t e11_0 = zero_vec, e11_1 = zero_vec;
             int16x8_t d1 = zero_vec, l_vec = zero_vec;
-#if defined(__APPLE__)
-            int16x8_t d1b = zero_vec;    /* alternate diagonal register, KSWV_16_BLOCKS2 */
-#endif
 
             /* Rank-1 freed-cell override per row (see the one-row body). */
             int16x8_t freedval_vec16, active_frread_0, active_frread_1;
@@ -3123,6 +3205,8 @@ int kswv::kswv_neon_16_impl(int16_t seq1SoA[],
     vst1q_s16(score, gmax_vec);
     vst1q_s16(te1,   te_vec);
     vst1q_s16(qe,    qe_vec);
+    int te[SIMD_WIDTH16];   /* the te lanes as rows, up to 65534 */
+    for (int l = 0; l < SIMD_WIDTH16; l++) te[l] = kswv_te_row(te1[l]);
 
     int live = 0;
     for (int l = 0; l < SIMD_WIDTH16 && (po_ind + l) < numPairs; l++) {
@@ -3131,18 +3215,18 @@ int kswv::kswv_neon_16_impl(int16_t seq1SoA[],
         ind = p[l].regid;
         if (phase) {
             if (aln[ind].score == score[l]) {
-                aln[ind].tb = aln[ind].te - te1[l];
+                aln[ind].tb = aln[ind].te - te[l];
                 aln[ind].qb = aln[ind].qe - qe[l];
             }
         } else {
             aln[ind].score = score[l];
-            aln[ind].te    = te1[l];
+            aln[ind].te    = te[l];
             aln[ind].qe    = qe[l];
             if (score[l] > 0) { qe[l] = 1; live++; } else qe[l] = 0;
         }
 #else
         aln[ind].score = score[l];
-        aln[ind].te    = te1[l];
+        aln[ind].te    = te[l];
         aln[ind].qe    = qe[l];
         if (score[l] > 0) { qe[l] = 1; live++; } else qe[l] = 0;
 #endif
@@ -3164,12 +3248,12 @@ int kswv::kswv_neon_16_impl(int16_t seq1SoA[],
         kswv_score2_none(p, aln, po_ind, numPairs, SIMD_WIDTH16);
         return 1;
     }
-    int16_t low[SIMD_WIDTH16]  __attribute((aligned(128)));
-    int16_t high[SIMD_WIDTH16] __attribute((aligned(128)));
+    int low[SIMD_WIDTH16]  __attribute((aligned(128)));
+    int high[SIMD_WIDTH16] __attribute((aligned(128)));
     for (int j = 0; j < SIMD_WIDTH16; j++) {
         int val = (score[j] + qmax - 1) / qmax;
-        low[j]  = te1[j] - val;
-        high[j] = te1[j] + val;
+        low[j]  = te[j] - val;
+        high[j] = te[j] + val;
     }
 
     /* rowMax entries produced: i == nrow on normal completion, and
@@ -3298,20 +3382,55 @@ static inline __m256i avx2_cpg_decode_16(__m256i s1)
     return _mm256_sub_epi16(s1, _mm256_and_si256(lab, _mm256_set1_epi16(4)));
 }
 
+/* The u8 freed-cell target of one reference row (see the one-row sweep in kswv256_u8_impl):
+ * fr_read where the row's byte is fr_ref, fr_read2 where it is fr_ref2, else FREED_INACTIVE8.
+ * The two-row sweep builds one per row with it; the one-row sweep keeps its inline form. */
+static inline __m256i avx2_freed_target8(__m256i r, int8_t fr_ref, int8_t fr_read,
+                                         int8_t fr_ref2, int8_t fr_read2)
+{
+    const __m256i rowfreed  = _mm256_cmpeq_epi8(r, _mm256_set1_epi8((char)fr_ref));
+    const __m256i rowfreed2 = _mm256_cmpeq_epi8(r, _mm256_set1_epi8((char)fr_ref2));
+    __m256i act = avx2_blendv_u8(rowfreed2, _mm256_set1_epi8((char)fr_read2),
+                                 _mm256_set1_epi8((char)FREED_INACTIVE8));
+    return avx2_blendv_u8(rowfreed, _mm256_set1_epi8((char)fr_read), act);
+}
+
+/* AddC (see kswv_freed_add_code): a reference row to its additive codes, once per
+ * row. pshufb maps a base or AMBR (0-4) to addc_row[r] (0-7); the blend keeps the
+ * 0xFF row pad as it is, as NEON's vqtbx1q_u8 does.
+ *
+ * The x86 pad rules under the additive index adds_epu8(code, s2), which pshufb
+ * reads as idx & 15 (or 0 when bit 7 is set). A real cell's sum is 0..15, so it
+ * reads its own slot. Any cell with a 0xFF operand saturates to bit 7 set and
+ * reads 0, as the xor did whenever exactly one operand was 0xFF. The one
+ * difference is 0xFF x 0xFF, which the xor read as the match entry: that cell
+ * is a row pad at a column past the lane's quantum, which the boundary mask
+ * zeroes in every body (the column is >= jsplit), or a dummy lane, whose cells
+ * are never read. X86_QPAD8 (6) sums to 6..13, a real slot, unlike NEON_QPAD8;
+ * the x86 bodies blend the pad cell to `shift` (0 under Sgn) after the lookup
+ * on every column that can hold it, so the slot it reads is overwritten, as it
+ * was under the xor. */
+static inline __m256i avx2_addc_recode(__m256i s1, __m256i addc_row_vec)
+{
+    return _mm256_blendv_epi8(_mm256_shuffle_epi8(addc_row_vec, s1), s1, s1);
+}
+
 /* Deferred query-end recovery shared by the AVX2 u8 and 16-bit bodies (I16): for each lane of
  * `active` (a full-lane mask; active_msk its movemask, non-zero), the first column j2 < ncol whose
  * stored H equals the row max, min{ j2 : H[j2] == imax }. blockMax holds the running row max
  * checkpointed after each QE_BLK columns (prefix maxima), so only the block(s) where a lane first
  * reaches imax are scanned; both are in the H domain the body uses (signed under Sgn). Every
- * operand is one 32-byte vector per column or block: column j2's H is at H1 + (j2 + 1) vectors,
- * its index at colIdx + j2 vectors. Lanes outside `active` come back all-ones; the caller blends
+ * operand is one 32-byte vector per column or block: column j2's H is at H1 + (j2 + hoff) vectors
+ * (hoff 1 for the H1 layout; 0 for row i of the u8 two-row sweep, whose H sits in its diagonal
+ * slot), its index at colIdx + j2 vectors. Lanes outside `active` come back all-ones; the caller blends
  * the result into its qe under `active`. See the rescan in kswv_neon_u8_impl for why this is the
  * column the inline strict-greater argmax picked. */
 template<bool I16>
 static inline __m256i avx2_lazy_qe(const void *blockMax, const void *H1, const void *colIdx, int ncol,
-                                   __m256i imax, __m256i active, int active_msk)
+                                   __m256i imax, __m256i active, int active_msk, bool rev, int hoff = 1)
 {
-    const __m256i *bm = (const __m256i *)blockMax, *h = (const __m256i *)H1, *ci = (const __m256i *)colIdx;
+    const __m256i *bm = (const __m256i *)blockMax, *ci = (const __m256i *)colIdx;
+    const __m256i *h = (const __m256i *)H1 + hoff;   // column j2's H at h + j2
     auto eqv = [](__m256i a, __m256i b) { return I16 ? _mm256_cmpeq_epi16(a, b) : _mm256_cmpeq_epi8(a, b); };
     __m256i iqe = _mm256_set1_epi8((char)0xFF), found = _mm256_setzero_si256();
     const int nblocks = (ncol + QE_BLK - 1) / QE_BLK;
@@ -3321,11 +3440,22 @@ static inline __m256i avx2_lazy_qe(const void *blockMax, const void *H1, const v
         found = _mm256_or_si256(found, reached);
         if (_mm256_movemask_epi8(newly)) {
             const int j0 = b * QE_BLK, j1 = (j0 + QE_BLK < ncol) ? (j0 + QE_BLK) : ncol;
-            __m256i got = _mm256_setzero_si256();
-            for (int j2 = j0; j2 < j1; j2++) {
-                const __m256i eq = _mm256_and_si256(eqv(_mm256_loadu_si256(h + j2 + 1), imax), newly);
-                iqe = avx2_blendv_u8(_mm256_andnot_si256(got, eq), _mm256_loadu_si256(ci + j2), iqe);
-                got = _mm256_or_si256(got, eq);
+            if (rev) {
+                /* Backward block rescan (BWA3_RESCUE_QE_REVSCAN; see the note above
+                 * rescue_qe_revscan_enabled): last to first with an unconditional select under
+                 * `newly`, so the last write leaves each such lane at its first column holding
+                 * imax, the forward scan's first hit, without its `got` mask. */
+                for (int j2 = j1 - 1; j2 >= j0; j2--) {
+                    const __m256i eq = _mm256_and_si256(eqv(_mm256_loadu_si256(h + j2), imax), newly);
+                    iqe = avx2_blendv_u8(eq, _mm256_loadu_si256(ci + j2), iqe);
+                }
+            } else {
+                __m256i got = _mm256_setzero_si256();
+                for (int j2 = j0; j2 < j1; j2++) {
+                    const __m256i eq = _mm256_and_si256(eqv(_mm256_loadu_si256(h + j2), imax), newly);
+                    iqe = avx2_blendv_u8(_mm256_andnot_si256(got, eq), _mm256_loadu_si256(ci + j2), iqe);
+                    got = _mm256_or_si256(got, eq);
+                }
             }
         }
         if ((_mm256_movemask_epi8(found) & active_msk) == active_msk) break;
@@ -3362,7 +3492,7 @@ static inline __m256i avx2_cmpge_s16(__m256i a, __m256i b)
  * fscan_scoring_ok admits the gap costs. Mirrors kswv_neon_u8. */
 int kswv::kswv256_u8(uint8_t seq1SoA[],
                      uint8_t seq2SoA[],
-                     int16_t nrow,
+                     int32_t nrow,
                      int16_t ncol,
                      SeqPair *p,
                      kswr_t *aln,
@@ -3374,25 +3504,45 @@ int kswv::kswv256_u8(uint8_t seq1SoA[],
     const bool fscan = rescue_fscan_enabled() &&
         fscan_scoring_ok(this->o_del, this->e_del, this->o_ins, this->e_ins, 255);
     const bool sgn = kswv_u8_signed_ok(fscan, this->o_ins, this->e_ins);   // see kswv256_u8_impl
-#define KSWV256_U8_DISPATCH(HF, CG, FS, SG)                                     \
-    kswv256_u8_impl<HF, CG, FS, SG>(seq1SoA, seq2SoA, nrow, ncol, p, aln,       \
-                                    po_ind, tid, numPairs, phase)
-    /* Cpg (--meth-context cpg) is a HasFreed arm only. */
+    /* The two-row sweep is an FScan body (as in kswv512_u8). */
+    const bool pair = fscan && rescue_rowpair_avx2_enabled();
+#define KSWV256_U8_DISPATCH(HF, CG, AC, FS, SG, RP)                             \
+    kswv256_u8_impl<HF, CG, AC, FS, SG, RP>(seq1SoA, seq2SoA, nrow, ncol, p,    \
+                                            aln, po_ind, tid, numPairs, phase)
+#define KSWV256_U8_DISPATCH_FS(HF, CG, AC, SG)                                  \
+    (pair ? KSWV256_U8_DISPATCH(HF, CG, AC, true, SG, true)                     \
+          : KSWV256_U8_DISPATCH(HF, CG, AC, true, SG, false))
+    /* Cpg (--meth-context cpg) is a HasFreed arm only, and keeps the blend:
+     * its seven reference codes have no additive code. */
     if (has_freed && cpg)
-        return sgn ? KSWV256_U8_DISPATCH(true, true, true, true)
-             : fscan ? KSWV256_U8_DISPATCH(true, true, true, false) : KSWV256_U8_DISPATCH(true, true, false, false);
+        return sgn ? KSWV256_U8_DISPATCH_FS(true, true, false, true)
+             : fscan ? KSWV256_U8_DISPATCH_FS(true, true, false, false)
+             : KSWV256_U8_DISPATCH(true, true, false, false, false, false);
+    /* AddC: one add and one lookup per cell instead of the xor lookup plus the
+     * freed-cell compare and blend (see kswv_freed_add_code). */
+    if (has_freed && addc && rescue_addc_enabled())
+        return sgn ? KSWV256_U8_DISPATCH_FS(true, false, true, true)
+             : fscan ? KSWV256_U8_DISPATCH_FS(true, false, true, false)
+             : KSWV256_U8_DISPATCH(true, false, true, false, false, false);
     if (has_freed)
-        return sgn ? KSWV256_U8_DISPATCH(true, false, true, true)
-             : fscan ? KSWV256_U8_DISPATCH(true, false, true, false) : KSWV256_U8_DISPATCH(true, false, false, false);
-    return sgn ? KSWV256_U8_DISPATCH(false, false, true, true)
-         : fscan ? KSWV256_U8_DISPATCH(false, false, true, false) : KSWV256_U8_DISPATCH(false, false, false, false);
+        return sgn ? KSWV256_U8_DISPATCH_FS(true, false, false, true)
+             : fscan ? KSWV256_U8_DISPATCH_FS(true, false, false, false)
+             : KSWV256_U8_DISPATCH(true, false, false, false, false, false);
+    return sgn ? KSWV256_U8_DISPATCH_FS(false, false, false, true)
+         : fscan ? KSWV256_U8_DISPATCH_FS(false, false, false, false)
+         : KSWV256_U8_DISPATCH(false, false, false, false, false, false);
+#undef KSWV256_U8_DISPATCH_FS
 #undef KSWV256_U8_DISPATCH
 }
 
-template<bool HasFreed, bool Cpg, bool FScan, bool Sgn>
+/* The u8 cell's table index: s1 ^ s2 (xor code), or under AddC the saturating
+ * sum of the row's additive code and s2 (see avx2_addc_recode). */
+#define KSWV_X86_U8_IDX256(S1, S2) \
+    (AddC ? _mm256_adds_epu8((S1), (S2)) : _mm256_xor_si256((S1), (S2)))
+template<bool HasFreed, bool Cpg, bool AddC, bool FScan, bool Sgn, bool RowPair>
 int kswv::kswv256_u8_impl(uint8_t seq1SoA[],
                      uint8_t seq2SoA[],
-                     int16_t nrow,
+                     int32_t nrow,
                      int16_t ncol,
                      SeqPair *p,
                      kswr_t *aln,
@@ -3406,8 +3556,12 @@ int kswv::kswv256_u8_impl(uint8_t seq1SoA[],
 
     const __m256i zero_vec = _mm256_setzero_si256();
 
-    /* Per-row running-max checkpoints; see kswv_neon_u8_impl. */
+    /* Per-row running-max checkpoints; see kswv_neon_u8_impl. blockMax1 holds
+     * row i+1's in the two-row sweep (row i and the one-row sweep use blockMax). */
     alignas(64) uint8_t blockMax[QE_MAXBLK * SIMD_WIDTH8];
+    alignas(64) uint8_t blockMax1[QE_MAXBLK * SIMD_WIDTH8];
+    (void) blockMax1;
+    static_assert(!RowPair || FScan, "the two-row sweep is an FScan body");
 
     /* Score lookup table (16 bytes). Indexed by (s1 ^ s2). */
     int8_t temp[SIMD_WIDTH8] __attribute__((aligned(64))) = {0};
@@ -3422,6 +3576,11 @@ int kswv::kswv256_u8_impl(uint8_t seq1SoA[],
     temp[4] = temp[5] = temp[6] = temp[7] = this->w_ambig;
     temp[8] = temp[9] = temp[10] = temp[11] = this->w_ambig;
     temp[12] = this->w_ambig;
+    /* AddC: the additive code's table, indexed by addc_row[s1] + s2 (see
+     * kswv_freed_add_code and avx2_addc_recode); it holds fr_val in the freed
+     * cells, so no per-cell blend runs. */
+    if (AddC)
+        for (int i = 0; i < 16; i++) temp[i] = this->addc_tbl[i];
     for (int i = 0; i < 16; i++) temp[i] += shift;
 
     /* Broadcast 16-byte table across both 128-bit lanes of a 256-bit
@@ -3446,6 +3605,10 @@ int kswv::kswv256_u8_impl(uint8_t seq1SoA[],
     /* The unbiased score table: the one above less its bias, entry by entry (exact modulo 256,
      * and every unbiased score fits a signed byte). Only the Sgn body reads sb_vec and permS. */
     const __m256i permS  = _mm256_sub_epi8(permSft, sft_vec);
+    /* AddC: the per-row reference recode (avx2_addc_recode). */
+    const __m256i addc_row_vec = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128((const __m128i*)this->addc_row));
+    (void) addc_row_vec;
 
     /* u8-tier saturation guard (see kswv_u8_saturation_guard). The u8 admission
      * bound keeps every admitted pair safe; this catches a violating param set
@@ -3497,6 +3660,28 @@ int kswv::kswv256_u8_impl(uint8_t seq1SoA[],
     const int nreal = kswv_real_lanes(po_ind, numPairs, SIMD_WIDTH8);
     const int jsplit = compute_jsplit(p, nreal, ncol, false);
     const int jdummy_fs = compute_jdummy(p, nreal, ncol, jsplit);
+    /* All-pad columns (BWA3_RESCUE_PADCOLS, signed-domain FScan body only), as
+     * in kswv512_u8_impl and kswv_neon_u8_impl. From the group's longest query
+     * up to jsplit, every real lane's query byte is X86_QPAD8 (past its len2,
+     * short of its quantum): the NEED_DUMMY andnot zeroes the score there and
+     * _mm256_adds_epi8(h00, 0) == h00, so [jzero, jsplit) takes m11 = h00 with
+     * no query load, xor, shuffle, pad compare or add. The freed-cell override
+     * never fires there (it compares s2 with a base code or FREED_INACTIVE8,
+     * never X86_QPAD8), and no boundary mask applies below jsplit. jsplit is
+     * taken over the real lanes; a dummy lane starts frozen and is never read
+     * (gmax, te, qe and the results skip it). The biased (!Sgn) body is
+     * excluded: its pad cell is subs(adds(h, shift), shift), which is not h
+     * when h + shift saturates. 0 leaves the range empty. */
+    int jzero = jsplit;
+    if (Sgn && FScan && rescue_padcols_enabled()) {
+        int maxLen2 = 0;
+        for (int l = 0; l < nreal; l++)
+            if (p[l].len2 > maxLen2) maxLen2 = p[l].len2;
+        jzero = maxLen2 < jsplit ? maxLen2 : jsplit;
+        if (jzero < jdummy_fs) jzero = jdummy_fs;
+    }
+    /* The lazy query-end rescan's order (BWA3_RESCUE_QE_REVSCAN; avx2_lazy_qe). */
+    const bool qe_revscan = rescue_qe_revscan_enabled();
     const __m256i cmax_vec   = _mm256_set1_epi8((char)255);
 
     __m256i gmax_vec   = zero_vec;
@@ -3544,18 +3729,218 @@ int kswv::kswv256_u8_impl(uint8_t seq1SoA[],
     __m256i pimax_vec = zero_vec;
     uint32_t mask32   = 0;
 
-    __m256i imax_vec;
     __m256i qe_vec = zero_vec;
 
+    /* Per-row epilogue, shared by the one-row and two-row sweeps (as KSWV512_U8_EPILOGUE is in
+     * kswv512_u8_impl): close the final checkpoint block, Block I (the lagged rowMax store),
+     * Block II (gmax, te with the freeze mask and the deferred query-end rescan) and the
+     * end-score / saturation exit update. It threads the cross-row state (pimax_vec, mask32,
+     * gmax_vec, frozen_vec, te_vec_lo/hi, qe_vec, exit0), so it MUST run once per row in ascending
+     * row order; the DP cells read none of it, which lets the two-row sweep compute both rows and
+     * then run the two epilogues back to back, byte-identical to the one-row loop. Column j's H
+     * of the row is at EPI_HBASE + (j + EPI_HOFF) vectors (H1, 1 for the one-row sweep and a
+     * pair's row i+1; H0, 0 for a pair's row i). The caller tests exit0. */
+#define KSWV256_U8_EPILOGUE(EPI_ROW, EPI_IMAX, EPI_BLOCKMAX, EPI_HBASE, EPI_HOFF) \
+    {                                                                                                       \
+        const int __row = (EPI_ROW);                                                                        \
+        __m256i epi_imax = (EPI_IMAX);                                                                      \
+        const __m256i i_vec_s16 = _mm256_set1_epi16((int16_t)__row);                                        \
+        /* Close the final (possibly partial) block; see kswv_neon_u8_impl. */                              \
+        _mm256_store_si256((__m256i*)((EPI_BLOCKMAX) + ((ncol - 1) / QE_BLK) * SIMD_WIDTH8),                \
+                           epi_imax);                                                                       \
+        /* Sgn: the row max back to the unsigned domain for the epilogue; the rescan below keeps            \
+         * comparing H and the checkpoints against the signed one (imax_h). */                              \
+        const __m256i imax_h = epi_imax;                                                                    \
+        if (Sgn) epi_imax = _mm256_xor_si256(epi_imax, sb_vec);                                             \
+                                                                                                            \
+        /* Block I - rowMax tracking. Same shape as NEON. */                                                \
+        if (__row > 0) {                                                                                    \
+            __m256i cmp_gt = avx2_cmpgt_u8(epi_imax, pimax_vec);                                            \
+            uint32_t msk32 = (uint32_t)_mm256_movemask_epi8(cmp_gt);                                        \
+            msk32 |= mask32;                                                                                \
+            pimax_vec = avx2_blendv_u8(cmp_gt, zero_vec, pimax_vec);                                        \
+            _mm256_storeu_si256((__m256i*)(rowMax + (__row - 1) * SIMD_WIDTH8), pimax_vec);                 \
+            mask32 = ~msk32;                                                                                \
+        }                                                                                                   \
+        pimax_vec = epi_imax;                                                                               \
+                                                                                                            \
+        /* Block II: gmax, te with freeze mask (fix 2) */                                                   \
+        __m256i cmp0 = avx2_cmpgt_u8(epi_imax, gmax_vec);                                                   \
+                                                                                                            \
+        /* 16-bit mirrors of cmp0 for te update (fix 1 split) */                                            \
+        __m256i cmp_lo_16 = avx2_cmpgt_s16(                                                                 \
+            avx2_widen_u8_lo(epi_imax), avx2_widen_u8_lo(gmax_vec));                                        \
+        __m256i cmp_hi_16 = avx2_cmpgt_s16(                                                                 \
+            avx2_widen_u8_hi(epi_imax), avx2_widen_u8_hi(gmax_vec));                                        \
+                                                                                                            \
+        /* 16-bit mirrors of frozen_vec to mask te updates. */                                              \
+        __m256i frozen_lo_16 = avx2_cmpgt_s16(                                                              \
+            avx2_widen_u8_lo(frozen_vec), _mm256_setzero_si256());                                          \
+        __m256i frozen_hi_16 = avx2_cmpgt_s16(                                                              \
+            avx2_widen_u8_hi(frozen_vec), _mm256_setzero_si256());                                          \
+                                                                                                            \
+        cmp_lo_16 = _mm256_andnot_si256(frozen_lo_16, cmp_lo_16);                                           \
+        cmp_hi_16 = _mm256_andnot_si256(frozen_hi_16, cmp_hi_16);                                           \
+        __m256i cmp0_active = _mm256_andnot_si256(frozen_vec, cmp0);                                        \
+                                                                                                            \
+        __m256i new_gmax = _mm256_max_epu8(gmax_vec, epi_imax);                                             \
+        gmax_vec = avx2_blendv_u8(frozen_vec, gmax_vec, new_gmax);                                          \
+                                                                                                            \
+        te_vec_lo = avx2_blendv_u8(cmp_lo_16, i_vec_s16, te_vec_lo);                                        \
+        te_vec_hi = avx2_blendv_u8(cmp_hi_16, i_vec_s16, te_vec_hi);                                        \
+                                                                                                            \
+        /* Deferred query-end recovery (avx2_lazy_qe); under Sgn the rescan compares H and the              \
+         * checkpoints against the signed row max, imax_h. */                                               \
+        const int active_msk = _mm256_movemask_epi8(cmp0_active);                                           \
+        if (active_msk)                                                                                     \
+            qe_vec = avx2_blendv_u8(cmp0_active,                                                            \
+                                    avx2_lazy_qe<false>((EPI_BLOCKMAX), (EPI_HBASE), this->colIdx8, ncol,   \
+                                                        imax_h, cmp0_active, active_msk, qe_revscan,        \
+                                                        (EPI_HOFF)),                                        \
+                                    qe_vec);                                                                \
+                                                                                                            \
+        /* End-score check + freeze update. */                                                              \
+        __m256i cmp_end = avx2_cmpge_u8(gmax_vec, endsc_vec);                                               \
+        uint32_t cmp_end_msk = (uint32_t)_mm256_movemask_epi8(cmp_end);                                     \
+        cmp_end_msk &= endsc_msk_a;                                                                         \
+                                                                                                            \
+        __m256i just_hit = _mm256_and_si256(cmp_end, has_endsc_vec);                                        \
+        frozen_vec = _mm256_or_si256(frozen_vec, just_hit);                                                 \
+                                                                                                            \
+        /* Overflow check. */                                                                               \
+        __m256i left_vec = _mm256_adds_epu8(gmax_vec, sft_vec);                                             \
+        __m256i cmp2     = avx2_cmpge_u8(left_vec, cmax_vec);                                               \
+        uint32_t cmp2_msk = (uint32_t)_mm256_movemask_epi8(cmp2);                                           \
+                                                                                                            \
+        exit0 = (~(cmp_end_msk | cmp2_msk)) & exit0;                                                        \
+    }
+
     int i, limit = nrow;
-    for (i = 0; i < nrow; i++) {
+    for (i = 0; i < nrow; ) {
+        if (RowPair && i + 1 < nrow) {
+            /* ---- Two target rows per column (the FScan cell only), the AVX2 twin of the
+             * kswv512_u8_impl / NEON two-row sweep. Row i reads its diagonal from H0[j] and
+             * its vertical gap from F[j+1], as the one-row sweep does. Row i+1's diagonal is
+             * row i's H one column back (d, the DP's 0 at column 0) and its vertical gap is
+             * row i's F, both in registers. So a column loads the query byte, H0 and F once
+             * and stores H1 and F once for both rows, and every lane's cells see the same
+             * inputs in the same column order as two one-row sweeps. Row i's H is written
+             * back into its dead diagonal slot H0[j] for its query-end rescan; the column -1
+             * boundary that clobbers is re-zeroed before the swap. Live across the column
+             * loop: the score table, the gap constants, the pad / boundary constants and, per
+             * row, s1, e11 and the row max, plus d -- 13 of the 16 ymm registers before the
+             * cell's temporaries in the !HasFreed body; the freed-cell targets spill. ---- */
+            const __m256i s1r_0 = _mm256_loadu_si256((const __m256i*)(seq1SoA + i * SIMD_WIDTH8));
+            const __m256i s1r_1 = _mm256_loadu_si256((const __m256i*)(seq1SoA + (i + 1) * SIMD_WIDTH8));
+            /* AddC: the rows' additive codes (see avx2_addc_recode). */
+            const __m256i s1_0 = Cpg ? avx2_cpg_decode_u8(s1r_0)
+                               : AddC ? avx2_addc_recode(s1r_0, addc_row_vec) : s1r_0;
+            const __m256i s1_1 = Cpg ? avx2_cpg_decode_u8(s1r_1)
+                               : AddC ? avx2_addc_recode(s1r_1, addc_row_vec) : s1r_1;
+            /* Freed-cell targets, one per row (see the one-row sweep below). */
+            __m256i freedval256, act0, act1;
+            if (HasFreed && !AddC) {
+                const int lab_ = Cpg ? 4 : 0;
+                freedval256 = _mm256_set1_epi8((char)(Sgn ? fr_val : fr_val + shift));
+                act0 = avx2_freed_target8(Cpg ? s1r_0 : s1_0, (int8_t)(fr_ref + lab_), fr_read,
+                                          (int8_t)(fr_ref2 + lab_), fr_read2);
+                act1 = avx2_freed_target8(Cpg ? s1r_1 : s1_1, (int8_t)(fr_ref + lab_), fr_read,
+                                          (int8_t)(fr_ref2 + lab_), fr_read2);
+            }
+            __m256i e11_0 = h_zero, e11_1 = h_zero;
+            __m256i imax0 = h_zero, imax1 = h_zero;
+            __m256i d = h_zero;
+            int j, qeNext = QE_BLK - 1, qeBlk = 0;
+
+            /* One FScan cell of KSWV_AVX2_U8_CELL_FS (same operations, same order) on
+             * register operands: diagonal H00, vertical gap F11 in, H11 and F21 out. */
+#define KSWV_AVX2_U8_ROW_FS(S1, ACT, S2, H00, H11, E11, F11, F21, IMAX, NEED_DUMMY, APPLY_BND, PADC) \
+            {                                                                       \
+                __m256i m11;                                                        \
+                if ((PADC) && Sgn) {                                                \
+                    m11 = (H00);   /* an all-pad column: see jzero above */         \
+                } else {                                                            \
+                    __m256i sbt = _mm256_shuffle_epi8(Sgn ? permS : permSft,        \
+                                                      KSWV_X86_U8_IDX256((S1), (S2))); \
+                    if (NEED_DUMMY) {                                               \
+                        const __m256i qp = _mm256_cmpeq_epi8((S2), qpad_vec);       \
+                        sbt = Sgn ? _mm256_andnot_si256(qp, sbt)                    \
+                                  : avx2_blendv_u8(qp, sft_vec, sbt);               \
+                    }                                                               \
+                    if (HasFreed && !AddC)                                          \
+                        sbt = _mm256_blendv_epi8(sbt, freedval256,                  \
+                                                 _mm256_cmpeq_epi8((S2), (ACT)));   \
+                    if (Sgn) {                                                      \
+                        m11 = _mm256_adds_epi8((H00), sbt);                         \
+                        if (APPLY_BND) m11 = _mm256_blendv_epi8(m11, sb_vec, (S2)); \
+                    } else {                                                        \
+                        m11 = _mm256_adds_epu8((H00), sbt);                         \
+                        if (APPLY_BND) m11 = _mm256_blendv_epi8(m11, zero_vec, (S2)); \
+                        m11 = _mm256_subs_epu8(m11, sft_vec);                       \
+                    }                                                               \
+                }                                                                   \
+                const __m256i g = Sgn ? _mm256_max_epi8(m11, (F11)) : _mm256_max_epu8(m11, (F11)); \
+                const __m256i t = Sgn ? _mm256_subs_epi8(g, oe_vec) : _mm256_subs_epu8(g, oe_vec); \
+                (H11) = Sgn ? _mm256_max_epi8(g, (E11)) : _mm256_max_epu8(g, (E11)); \
+                (IMAX) = Sgn ? _mm256_max_epi8((IMAX), g) : _mm256_max_epu8((IMAX), g); \
+                (E11) = Sgn ? _mm256_max_epi8(t, _mm256_subs_epi8((E11), e_ins_vec)) \
+                            : _mm256_max_epu8(t, _mm256_subs_epu8((E11), e_ins_vec)); \
+                (F21) = Sgn ? _mm256_max_epi8(t, _mm256_subs_epi8((F11), e_del_vec)) \
+                            : _mm256_max_epu8(t, _mm256_subs_epu8((F11), e_del_vec)); \
+            }
+            /* Reads the pair's state above and the loop index j by name. */
+#define KSWV_AVX2_U8_CELL_PAIR_FS(NEED_DUMMY, APPLY_BND, PADC)                      \
+            {                                                                       \
+                const __m256i h00 = _mm256_loadu_si256((const __m256i*)(H0 + j * SIMD_WIDTH8)); \
+                const __m256i f11 = _mm256_loadu_si256((const __m256i*)(F + (j + 1) * SIMD_WIDTH8)); \
+                __m256i s2 = zero_vec;                                              \
+                if (!((PADC) && Sgn))                                               \
+                    s2 = _mm256_loadu_si256((const __m256i*)(seq2SoA + j * SIMD_WIDTH8)); \
+                __m256i h0v, h1v, f0, f1;                                           \
+                KSWV_AVX2_U8_ROW_FS(s1_0, act0, s2, h00, h0v, e11_0, f11, f0, imax0, \
+                                    NEED_DUMMY, APPLY_BND, PADC)                    \
+                KSWV_AVX2_U8_ROW_FS(s1_1, act1, s2, d, h1v, e11_1, f0, f1, imax1,  \
+                                    NEED_DUMMY, APPLY_BND, PADC)                    \
+                _mm256_storeu_si256((__m256i*)(H0 + j * SIMD_WIDTH8), h0v);         \
+                _mm256_storeu_si256((__m256i*)(H1 + (j + 1) * SIMD_WIDTH8), h1v);   \
+                _mm256_storeu_si256((__m256i*)(F + (j + 1) * SIMD_WIDTH8), f1);     \
+                d = h0v;                                                            \
+                if (j == qeNext) {                                                  \
+                    _mm256_store_si256((__m256i*)(blockMax + qeBlk * SIMD_WIDTH8), imax0); \
+                    _mm256_store_si256((__m256i*)(blockMax1 + qeBlk * SIMD_WIDTH8), imax1); \
+                    qeBlk++; qeNext += QE_BLK;                                      \
+                }                                                                   \
+            }
+            for (j = 0; j < jdummy_fs; j++) KSWV_AVX2_U8_CELL_PAIR_FS(false, false, false)
+            for (; j < jzero; j++)          KSWV_AVX2_U8_CELL_PAIR_FS(true, false, false)
+            for (; j < jsplit; j++)         KSWV_AVX2_U8_CELL_PAIR_FS(true, false, true)
+            for (; j < ncol; j++)           KSWV_AVX2_U8_CELL_PAIR_FS(true, true, false)
+#undef KSWV_AVX2_U8_CELL_PAIR_FS
+#undef KSWV_AVX2_U8_ROW_FS
+
+            /* Row epilogues in row order: an exit at row i must stop before row i+1's, as in
+             * the one-row loop. */
+            KSWV256_U8_EPILOGUE(i, imax0, blockMax, H0, 0)
+            if (exit0 == 0) { limit = i; i += 1; break; }
+            KSWV256_U8_EPILOGUE(i + 1, imax1, blockMax1, H1, 1)
+            if (exit0 == 0) { limit = i + 1; i += 2; break; }
+            /* Restore the column -1 boundary the in-place store clobbered (H0[0] held row i's
+             * column 0); after the swap this buffer is H1, then H0 again two rows on, when its
+             * [0] must read the DP's 0. */
+            _mm256_storeu_si256((__m256i*)H0, h_zero);
+
+            uint8_t *S = H1; H1 = H0; H0 = S;
+            i += 2;
+            continue;
+        }
+
         __m256i e11 = h_zero;
         /* Cpg: the raw (CpG-labelled) byte picks the freed lanes below; the
          * cells score the decoded base code (avx2_cpg_decode_u8). */
         const __m256i s1r = _mm256_loadu_si256((const __m256i*)(seq1SoA + i * SIMD_WIDTH8));
-        __m256i s1  = Cpg ? avx2_cpg_decode_u8(s1r) : s1r;
-        imax_vec    = h_zero;
-        __m256i i_vec_s16 = _mm256_set1_epi16((int16_t)i);
+        __m256i s1  = Cpg ? avx2_cpg_decode_u8(s1r)
+                    : AddC ? avx2_addc_recode(s1r, addc_row_vec) : s1r;   /* AddC: see the pair */
+        __m256i imax_vec = h_zero;
 
         /* Freed-cell override (issue 173, bisulfite OT/OB + TAPS neutral). The
          * freed cell (s1==fr_ref, s2==fr_read) scores fr_val. s1 is
@@ -3570,7 +3955,7 @@ int kswv::kswv256_u8_impl(uint8_t seq1SoA[],
          * the mirror == primary so the second blend is idempotent. Both cells score
          * the same fr_val, so one freedval256 covers the folded target below. */
         __m256i freedval256, active_frread;
-        if (HasFreed) {
+        if (HasFreed && !AddC) {
             freedval256 = _mm256_set1_epi8((char)(Sgn ? fr_val : fr_val + shift));
             /* Cpg: freed only where the raw byte is the label fr_ref + 4. */
             const int lab_ = Cpg ? 4 : 0;
@@ -3594,7 +3979,7 @@ int kswv::kswv256_u8_impl(uint8_t seq1SoA[],
             __m256i s2  = _mm256_loadu_si256((const __m256i*)(seq2SoA + j * SIMD_WIDTH8)); \
             __m256i f11 = _mm256_loadu_si256((const __m256i*)(F + (j + 1) * SIMD_WIDTH8)); \
  \
-            __m256i xor_val = _mm256_xor_si256(s1, s2); \
+            __m256i xor_val = KSWV_X86_U8_IDX256(s1, s2); \
             __m256i sbt     = _mm256_shuffle_epi8(permSft, xor_val); \
  \
             if (NEED_DUMMY) { \
@@ -3607,7 +3992,7 @@ int kswv::kswv256_u8_impl(uint8_t seq1SoA[],
              * active freed base (active_frread, built once per row above). One \
              * cmpeq + one blendv; FREED_INACTIVE8 lanes never match any s2 value \
              * (0-3/5/6/8 or the 0xFF pad) so they pass through. */ \
-            if (HasFreed) { \
+            if (HasFreed && !AddC) { \
                 sbt = _mm256_blendv_epi8(sbt, freedval256, \
                                          _mm256_cmpeq_epi8(s2, active_frread)); \
             } \
@@ -3665,20 +4050,23 @@ int kswv::kswv256_u8_impl(uint8_t seq1SoA[],
          * (bit 7 set), so m11 = sat(h00 - shift) <= h00, or h00 under the
          * X86_QPAD8 blend. The query half needs no compare: blendv keys on bit 7
          * of each mask byte, and bit 7 of s2 is set exactly on the 0xFF pad. */
-#define KSWV_AVX2_U8_CELL_FS(NEED_DUMMY, APPLY_BND) \
+#define KSWV_AVX2_U8_CELL_FS(NEED_DUMMY, APPLY_BND, PADC) \
 { \
             __m256i h00 = _mm256_loadu_si256((const __m256i*)(H0 + j * SIMD_WIDTH8)); \
-            __m256i s2  = _mm256_loadu_si256((const __m256i*)(seq2SoA + j * SIMD_WIDTH8)); \
             __m256i f11 = _mm256_loadu_si256((const __m256i*)(F + (j + 1) * SIMD_WIDTH8)); \
-            __m256i sbt = _mm256_shuffle_epi8(Sgn ? permS : permSft, _mm256_xor_si256(s1, s2)); \
+            __m256i m11; \
+            if ((PADC) && Sgn) { \
+                m11 = h00;   /* an all-pad column: see jzero above */ \
+            } else { \
+            __m256i s2  = _mm256_loadu_si256((const __m256i*)(seq2SoA + j * SIMD_WIDTH8)); \
+            __m256i sbt = _mm256_shuffle_epi8(Sgn ? permS : permSft, KSWV_X86_U8_IDX256(s1, s2)); \
             if (NEED_DUMMY) { \
                 const __m256i qp = _mm256_cmpeq_epi8(s2, qpad_vec); \
                 sbt = Sgn ? _mm256_andnot_si256(qp, sbt) : avx2_blendv_u8(qp, sft_vec, sbt); \
             } \
-            if (HasFreed) \
+            if (HasFreed && !AddC) \
                 sbt = _mm256_blendv_epi8(sbt, freedval256, \
                                          _mm256_cmpeq_epi8(s2, active_frread)); \
-            __m256i m11; \
             if (Sgn) { \
                 m11 = _mm256_adds_epi8(h00, sbt); \
                 if (APPLY_BND) m11 = _mm256_blendv_epi8(m11, sb_vec, s2); \
@@ -3686,6 +4074,7 @@ int kswv::kswv256_u8_impl(uint8_t seq1SoA[],
                 m11 = _mm256_adds_epu8(h00, sbt); \
                 if (APPLY_BND) m11 = _mm256_blendv_epi8(m11, zero_vec, s2); \
                 m11 = _mm256_subs_epu8(m11, sft_vec); \
+            } \
             } \
             const __m256i g = Sgn ? _mm256_max_epi8(m11, f11) : _mm256_max_epu8(m11, f11); \
             const __m256i t = Sgn ? _mm256_subs_epi8(g, oe_vec) : _mm256_subs_epu8(g, oe_vec); \
@@ -3705,9 +4094,10 @@ int kswv::kswv256_u8_impl(uint8_t seq1SoA[],
         int qeNext = QE_BLK - 1, qeBlk = 0;
         int j = 0;
         if (FScan) {
-            for (; j < jdummy_fs; j++) KSWV_AVX2_U8_CELL_FS(false, false)
-            for (; j < jsplit; j++)    KSWV_AVX2_U8_CELL_FS(true, false)
-            for (; j < ncol; j++)      KSWV_AVX2_U8_CELL_FS(true, true)
+            for (; j < jdummy_fs; j++) KSWV_AVX2_U8_CELL_FS(false, false, false)
+            for (; j < jzero; j++)     KSWV_AVX2_U8_CELL_FS(true, false, false)
+            for (; j < jsplit; j++)    KSWV_AVX2_U8_CELL_FS(true, false, true)
+            for (; j < ncol; j++)      KSWV_AVX2_U8_CELL_FS(true, true, false)
         } else {
             for (; j < jdummy_a2; j++) KSWV_AVX2_U8_CELL(false)
             for (; j < ncol; j++)      KSWV_AVX2_U8_CELL(true)
@@ -3715,79 +4105,14 @@ int kswv::kswv256_u8_impl(uint8_t seq1SoA[],
 #undef KSWV_AVX2_U8_CELL_FS
 #undef KSWV_AVX2_U8_CELL
 
-        /* Close the final (possibly partial) block; see kswv_neon_u8_impl. */
-        _mm256_store_si256((__m256i*)(blockMax + ((ncol - 1) / QE_BLK) * SIMD_WIDTH8),
-                           imax_vec);
-        /* Sgn: the row max back to the unsigned domain for the epilogue; the rescan below keeps
-         * comparing H and the checkpoints against the signed one (imax_h). */
-        const __m256i imax_h = imax_vec;
-        if (Sgn) imax_vec = _mm256_xor_si256(imax_vec, sb_vec);
-
-        /* Block I - rowMax tracking. Same shape as NEON. */
-        if (i > 0) {
-            __m256i cmp_gt = avx2_cmpgt_u8(imax_vec, pimax_vec);
-            uint32_t msk32 = (uint32_t)_mm256_movemask_epi8(cmp_gt);
-            msk32 |= mask32;
-            pimax_vec = avx2_blendv_u8(cmp_gt, zero_vec, pimax_vec);
-            _mm256_storeu_si256((__m256i*)(rowMax + (i - 1) * SIMD_WIDTH8), pimax_vec);
-            mask32 = ~msk32;
-        }
-        pimax_vec = imax_vec;
-
-        /* Block II: gmax, te with freeze mask (fix 2) */
-        __m256i cmp0 = avx2_cmpgt_u8(imax_vec, gmax_vec);
-        uint32_t cmp0_msk = (uint32_t)_mm256_movemask_epi8(cmp0);
-        cmp0_msk &= exit0;
-
-        /* 16-bit mirrors of cmp0 for te update (fix 1 split) */
-        __m256i cmp_lo_16 = avx2_cmpgt_s16(
-            avx2_widen_u8_lo(imax_vec), avx2_widen_u8_lo(gmax_vec));
-        __m256i cmp_hi_16 = avx2_cmpgt_s16(
-            avx2_widen_u8_hi(imax_vec), avx2_widen_u8_hi(gmax_vec));
-
-        /* 16-bit mirrors of frozen_vec to mask te updates. */
-        __m256i frozen_lo_16 = avx2_cmpgt_s16(
-            avx2_widen_u8_lo(frozen_vec), _mm256_setzero_si256());
-        __m256i frozen_hi_16 = avx2_cmpgt_s16(
-            avx2_widen_u8_hi(frozen_vec), _mm256_setzero_si256());
-
-        cmp_lo_16 = _mm256_andnot_si256(frozen_lo_16, cmp_lo_16);
-        cmp_hi_16 = _mm256_andnot_si256(frozen_hi_16, cmp_hi_16);
-        __m256i cmp0_active = _mm256_andnot_si256(frozen_vec, cmp0);
-
-        __m256i new_gmax = _mm256_max_epu8(gmax_vec, imax_vec);
-        gmax_vec = avx2_blendv_u8(frozen_vec, gmax_vec, new_gmax);
-
-        te_vec_lo = avx2_blendv_u8(cmp_lo_16, i_vec_s16, te_vec_lo);
-        te_vec_hi = avx2_blendv_u8(cmp_hi_16, i_vec_s16, te_vec_hi);
-
-        /* Deferred query-end recovery (avx2_lazy_qe); under Sgn the rescan compares H and the
-         * checkpoints against the signed row max, imax_h. */
-        const int active_msk = _mm256_movemask_epi8(cmp0_active);
-        if (active_msk)
-            qe_vec = avx2_blendv_u8(cmp0_active,
-                                    avx2_lazy_qe<false>(blockMax, H1, this->colIdx8, ncol, imax_h, cmp0_active,
-                                                        active_msk),
-                                    qe_vec);
-
-        /* End-score check + freeze update. */
-        __m256i cmp_end = avx2_cmpge_u8(gmax_vec, endsc_vec);
-        uint32_t cmp_end_msk = (uint32_t)_mm256_movemask_epi8(cmp_end);
-        cmp_end_msk &= endsc_msk_a;
-
-        __m256i just_hit = _mm256_and_si256(cmp_end, has_endsc_vec);
-        frozen_vec = _mm256_or_si256(frozen_vec, just_hit);
-
-        /* Overflow check. */
-        __m256i left_vec = _mm256_adds_epu8(gmax_vec, sft_vec);
-        __m256i cmp2     = avx2_cmpge_u8(left_vec, cmax_vec);
-        uint32_t cmp2_msk = (uint32_t)_mm256_movemask_epi8(cmp2);
-
-        exit0 = (~(cmp_end_msk | cmp2_msk)) & exit0;
+        KSWV256_U8_EPILOGUE(i, imax_vec, blockMax, H1, 1)
         if (exit0 == 0) { limit = i++; break; }
 
         uint8_t *S = H1; H1 = H0; H0 = S;
+        i++;
     }
+#undef KSWV256_U8_EPILOGUE
+#undef KSWV_X86_U8_IDX256
 
     /* Guard on i > 0: when every pair in the batch has len1 == 0, nrow
      * is 0, the DP loop never runs, and `i - 1` underflows into the
@@ -3809,15 +4134,15 @@ int kswv::kswv256_u8_impl(uint8_t seq1SoA[],
     int live = 0;
     for (int l = 0; l < SIMD_WIDTH8 && (po_ind + l) < numPairs; l++) {
         int ind = p[l].regid;
-        int16_t *te = te1;
+        const int te_l = kswv_te_row(te1[l]);   /* the te lane as a row, up to 65534 */
         if (phase) {
             if (aln[ind].score == score[l]) {
-                aln[ind].tb = aln[ind].te - te[l];
+                aln[ind].tb = aln[ind].te - te_l;
                 aln[ind].qb = aln[ind].qe - qe[l];
             }
         } else {
             aln[ind].score = score[l] + shift < 255 ? score[l] : 255;
-            aln[ind].te = te[l];
+            aln[ind].te = te_l;
             aln[ind].qe = qe[l];
             if (aln[ind].score != 255) { qe[l] = 1; live++; }
             else qe[l] = 0;
@@ -3846,14 +4171,6 @@ int kswv::kswv256_u8_impl(uint8_t seq1SoA[],
         kswv_score2_none(p, aln, po_ind, numPairs, SIMD_WIDTH8);
         return 1;
     }
-    int16_t low[SIMD_WIDTH8]  __attribute__((aligned(64)));
-    int16_t high[SIMD_WIDTH8] __attribute__((aligned(64)));
-    for (int j = 0; j < SIMD_WIDTH8; j++) {
-        int val = (score[j] + qmax - 1) / qmax;
-        low[j]  = te1[j] - val;
-        high[j] = te1[j] + val;
-    }
-
     /* rowMax entries produced: i == limit on normal completion, and
      * i == limit + 1 after early exit (limit = i++ stores old i). Using i
      * directly gives a single expression that covers both exit paths and
@@ -3885,9 +4202,12 @@ int kswv::kswv256_u8_impl(uint8_t seq1SoA[],
 
         const int len1_l = (int)p[l].len1;
         const int nrows  = processed_rows < len1_l ? processed_rows : len1_l;
+        /* The exclusion zone around the best row, in int as ksw_align2 keeps it. */
+        const int te_l = kswv_te_row(te1[l]);
+        const int val  = (score[l] + qmax - 1) / qmax;
         int score2, te2;
         kswv_score2_scan_bits_u8<SIMD_WIDTH8>(rowMax, score2Bits, nrows, l, (int)minsc[l],
-                                              (int)low[l], (int)high[l], &score2, &te2);
+                                              te_l - val, te_l + val, &score2, &te2);
         aln[ind].score2 = score2;
         aln[ind].te2    = te2;
     }
@@ -3957,11 +4277,13 @@ void kswv::kswvBatchWrapper8_avx2(SeqPair *pairArray,
             if (maxLen1 < sp.len1) maxLen1 = sp.len1;
             if (maxLen2 < quant[j]) maxLen2 = quant[j];
         }
+        xassert(maxLen1 <= KSWV_MAX_LEN1, "kswv: reference window exceeds the kernel's row limit");
+        xassert(maxLen2 <= INT16_MAX, "kswv: padded query exceeds the kernel's column limit");
         x86_soa_pack<SIMD_WIDTH8>(mySeq1SoA, seq1p, len1a, len1a, maxLen1 + 1, 0xFF, 0xFF, false, AMBIG_, AMBR);
         x86_soa_pack<SIMD_WIDTH8>(mySeq2SoA, seq2p, len2a, quant, maxLen2 + 1, X86_QPAD8, 0xFF, true, AMBIG_, AMBQ);
 
         kswv256_u8(mySeq1SoA, mySeq2SoA,
-                   (int16_t)maxLen1, (int16_t)maxLen2,
+                   maxLen1, (int16_t)maxLen2,
                    pairArray + i, aln, i, tid,
                    numPairs, phase);
     }
@@ -4011,7 +4333,7 @@ void kswv::getScores8(SeqPair *pairArray,
  * against the int16 lane (fscan_scoring_ok). */
 int kswv::kswv256_16(int16_t seq1SoA[],
                      int16_t seq2SoA[],
-                     int16_t nrow,
+                     int32_t nrow,
                      int16_t ncol,
                      SeqPair *p,
                      kswr_t *aln,
@@ -4037,7 +4359,7 @@ int kswv::kswv256_16(int16_t seq1SoA[],
 template<bool HasFreed, bool Cpg, bool FScan>
 int kswv::kswv256_16_impl(int16_t seq1SoA[],
                      int16_t seq2SoA[],
-                     int16_t nrow,
+                     int32_t nrow,
                      int16_t ncol,
                      SeqPair *p,
                      kswr_t *aln,
@@ -4089,6 +4411,8 @@ int kswv::kswv256_16_impl(int16_t seq1SoA[],
      * pads with the 0xFFFF query sentinel, the query half of the boundary mask
      * -- the only half FScan keeps -- is dead. */
     const int jsplit = compute_jsplit(p, SIMD_WIDTH16, ncol, true);
+    /* The lazy query-end rescan's order (BWA3_RESCUE_QE_REVSCAN; avx2_lazy_qe). */
+    const bool qe_revscan = rescue_qe_revscan_enabled();
 
     __m256i gmax_vec   = zero_vec;
     __m256i te_vec     = _mm256_set1_epi16(-1);
@@ -4297,7 +4621,7 @@ int kswv::kswv256_16_impl(int16_t seq1SoA[],
         const int active_msk = _mm256_movemask_epi8(cmp0_active);
         if (active_msk)
             qe_vec = avx2_blendv_u8(cmp0_active,
-                                    avx2_lazy_qe<true>(blockMax, H1, colIdx, ncol, imax_vec, cmp0_active, active_msk),
+                                    avx2_lazy_qe<true>(blockMax, H1, colIdx, ncol, imax_vec, cmp0_active, active_msk, qe_revscan),
                                     qe_vec);
 
         /* Freeze newly endsc-qualifying lanes (has_endsc gate). */
@@ -4337,18 +4661,20 @@ int kswv::kswv256_16_impl(int16_t seq1SoA[],
     _mm256_storeu_si256((__m256i*)score, gmax_vec);
     _mm256_storeu_si256((__m256i*)te1,   te_vec);
     _mm256_storeu_si256((__m256i*)qe,    qe_vec);
+    int te[SIMD_WIDTH16];   /* the te lanes as rows, up to 65534 */
+    for (int l = 0; l < SIMD_WIDTH16; l++) te[l] = kswv_te_row(te1[l]);
 
     int live = 0;
     for (int l = 0; l < SIMD_WIDTH16 && (po_ind + l) < numPairs; l++) {
         int ind = p[l].regid;
         if (phase) {
             if (aln[ind].score == score[l]) {
-                aln[ind].tb = aln[ind].te - te1[l];
+                aln[ind].tb = aln[ind].te - te[l];
                 aln[ind].qb = aln[ind].qe - qe[l];
             }
         } else {
             aln[ind].score = score[l];
-            aln[ind].te    = te1[l];
+            aln[ind].te    = te[l];
             aln[ind].qe    = qe[l];
             if (score[l] > 0) { qe[l] = 1; live++; } else qe[l] = 0;
         }
@@ -4367,12 +4693,12 @@ int kswv::kswv256_16_impl(int16_t seq1SoA[],
         kswv_score2_none(p, aln, po_ind, numPairs, SIMD_WIDTH16);
         return 1;
     }
-    int16_t low[SIMD_WIDTH16]  __attribute__((aligned(64)));
-    int16_t high[SIMD_WIDTH16] __attribute__((aligned(64)));
+    int low[SIMD_WIDTH16]  __attribute__((aligned(64)));
+    int high[SIMD_WIDTH16] __attribute__((aligned(64)));
     for (int j = 0; j < SIMD_WIDTH16; j++) {
         int val = (score[j] + qmax - 1) / qmax;
-        low[j]  = te1[j] - val;
-        high[j] = te1[j] + val;
+        low[j]  = te[j] - val;
+        high[j] = te[j] + val;
     }
 
     const int processed_rows = i;
@@ -4489,11 +4815,13 @@ void kswv::kswvBatchWrapper16_avx2(SeqPair *pairArray,
             if (maxLen1 < sp.len1) maxLen1 = sp.len1;
             if (maxLen2 < quant[j]) maxLen2 = quant[j];
         }
+        xassert(maxLen1 <= KSWV_MAX_LEN1, "kswv: reference window exceeds the kernel's row limit");
+        xassert(maxLen2 <= INT16_MAX, "kswv: padded query exceeds the kernel's column limit");
         x86_soa_pack_u16<SIMD_WIDTH16>((uint16_t *)mySeq1SoA, seq1p, len1a, len1a, maxLen1 + 1, 0xFFFF, 0xFFFF, AMBIG_, AMBR16);
         x86_soa_pack_u16<SIMD_WIDTH16>((uint16_t *)mySeq2SoA, seq2p, len2a, quant, maxLen2 + 1, DUMMY3, 0xFFFF, AMBIG_, AMBQ16);
 
         kswv256_16(mySeq1SoA, mySeq2SoA,
-                   (int16_t)maxLen1, (int16_t)maxLen2,
+                   maxLen1, (int16_t)maxLen2,
                    pairArray + i, aln, i, tid,
                    numPairs, phase);
     }
@@ -4536,6 +4864,14 @@ static inline __m512i kswv512_cpg_decode_16(__m512i s1)
     const __mmask32 lab = _mm512_cmple_epu16_mask(_mm512_sub_epi16(s1, _mm512_set1_epi16(5)),
                                                   _mm512_set1_epi16(1));
     return _mm512_mask_sub_epi16(s1, lab, s1, _mm512_set1_epi16(4));
+}
+
+/* AddC (see kswv_freed_add_code): a reference row to its additive codes, once per
+ * row; the 0xFF row pad is kept as it is. The pad rules are avx2_addc_recode's. */
+static inline __m512i kswv512_addc_recode(__m512i s1, __m512i addc_row512)
+{
+    return _mm512_mask_blend_epi8(_mm512_movepi8_mask(s1),
+                                  _mm512_shuffle_epi8(addc_row512, s1), s1);
 }
 
 static inline __m512i kswv512_freed_target8(__m512i s1, int8_t fr_ref, int8_t fr_read,
@@ -4681,6 +5017,8 @@ void kswv::kswvBatchWrapper8(SeqPair *pairArray,
                 if(maxLen1 < sp.len1) maxLen1 = sp.len1;
                 if(maxLen2 < quant[j]) maxLen2 = quant[j];
             }
+            xassert(maxLen1 <= KSWV_MAX_LEN1, "kswv: reference window exceeds the kernel's row limit");
+            xassert(maxLen2 <= INT16_MAX, "kswv: padded query exceeds the kernel's column limit");
             x86_soa_pack<SIMD_WIDTH8>(mySeq1SoA, seq1p, len1a, len1a, maxLen1 + 1, 0xFF, 0xFF, false, AMBIG_, AMBR);
             x86_soa_pack<SIMD_WIDTH8>(mySeq2SoA, seq2p, len2a, quant, maxLen2 + 1, X86_QPAD8, 0xFF, true, AMBIG_, AMBQ);
 
@@ -4738,7 +5076,7 @@ void kswv::kswvBatchWrapper8(SeqPair *pairArray,
 /* Thin dispatcher: see kswv256_u8 / kswv_neon_u8. */
 int kswv::kswv512_u8(uint8_t seq1SoA[],
                      uint8_t seq2SoA[],
-                     int16_t nrow,
+                     int32_t nrow,
                      int16_t ncol,
                      SeqPair *p,
                      kswr_t *aln,
@@ -4752,32 +5090,40 @@ int kswv::kswv512_u8(uint8_t seq1SoA[],
     const bool sgn = kswv_u8_signed_ok(fscan, this->o_ins, this->e_ins);   // as on AVX2
     /* The two-row sweep is an FScan body only; the original cell keeps one row. */
     const bool pair = fscan && rescue_rowpair_enabled();
-#define KSWV512_U8_DISPATCH(HF, CG, FS, SG, RP)                                 \
-    kswv512_u8_impl<HF, CG, FS, SG, RP>(seq1SoA, seq2SoA, nrow, ncol, p, aln,   \
-                                        po_ind, tid, numPairs, phase)
-#define KSWV512_U8_DISPATCH_FS(HF, CG, SG)                                      \
-    (pair ? KSWV512_U8_DISPATCH(HF, CG, true, SG, true)                         \
-          : KSWV512_U8_DISPATCH(HF, CG, true, SG, false))
-    /* Cpg (--meth-context cpg) is a HasFreed arm only. */
+#define KSWV512_U8_DISPATCH(HF, CG, AC, FS, SG, RP)                             \
+    kswv512_u8_impl<HF, CG, AC, FS, SG, RP>(seq1SoA, seq2SoA, nrow, ncol, p,    \
+                                            aln, po_ind, tid, numPairs, phase)
+#define KSWV512_U8_DISPATCH_FS(HF, CG, AC, SG)                                  \
+    (pair ? KSWV512_U8_DISPATCH(HF, CG, AC, true, SG, true)                     \
+          : KSWV512_U8_DISPATCH(HF, CG, AC, true, SG, false))
+    /* Cpg (--meth-context cpg) is a HasFreed arm only, and keeps the blend:
+     * its seven reference codes have no additive code. */
     if (has_freed && cpg)
-        return sgn ? KSWV512_U8_DISPATCH_FS(true, true, true)
-             : fscan ? KSWV512_U8_DISPATCH_FS(true, true, false)
-             : KSWV512_U8_DISPATCH(true, true, false, false, false);
+        return sgn ? KSWV512_U8_DISPATCH_FS(true, true, false, true)
+             : fscan ? KSWV512_U8_DISPATCH_FS(true, true, false, false)
+             : KSWV512_U8_DISPATCH(true, true, false, false, false, false);
+    /* AddC: one add and one lookup per cell instead of the xor lookup plus the
+     * freed-cell compare and blend (see kswv_freed_add_code), where
+     * rescue_addc512_enabled says so: by default on AMD Zen 4 and Zen 5 only. */
+    if (has_freed && addc && rescue_addc512_enabled())
+        return sgn ? KSWV512_U8_DISPATCH_FS(true, false, true, true)
+             : fscan ? KSWV512_U8_DISPATCH_FS(true, false, true, false)
+             : KSWV512_U8_DISPATCH(true, false, true, false, false, false);
     if (has_freed)
-        return sgn ? KSWV512_U8_DISPATCH_FS(true, false, true)
-             : fscan ? KSWV512_U8_DISPATCH_FS(true, false, false)
-             : KSWV512_U8_DISPATCH(true, false, false, false, false);
-    return sgn ? KSWV512_U8_DISPATCH_FS(false, false, true)
-         : fscan ? KSWV512_U8_DISPATCH_FS(false, false, false)
-         : KSWV512_U8_DISPATCH(false, false, false, false, false);
+        return sgn ? KSWV512_U8_DISPATCH_FS(true, false, false, true)
+             : fscan ? KSWV512_U8_DISPATCH_FS(true, false, false, false)
+             : KSWV512_U8_DISPATCH(true, false, false, false, false, false);
+    return sgn ? KSWV512_U8_DISPATCH_FS(false, false, false, true)
+         : fscan ? KSWV512_U8_DISPATCH_FS(false, false, false, false)
+         : KSWV512_U8_DISPATCH(false, false, false, false, false, false);
 #undef KSWV512_U8_DISPATCH_FS
 #undef KSWV512_U8_DISPATCH
 }
 
-template<bool HasFreed, bool Cpg, bool FScan, bool Sgn, bool RowPair>
+template<bool HasFreed, bool Cpg, bool AddC, bool FScan, bool Sgn, bool RowPair>
 int kswv::kswv512_u8_impl(uint8_t seq1SoA[],
                      uint8_t seq2SoA[],
-                     int16_t nrow,
+                     int32_t nrow,
                      int16_t ncol,
                      SeqPair *p,
                      kswr_t *aln,
@@ -4819,6 +5165,11 @@ int kswv::kswv512_u8_impl(uint8_t seq1SoA[],
     temp[4] = temp[5] = temp[6] = temp[7] =  this->w_ambig;    // 3. beyond boundary
     temp[8] = temp[9] = temp[10] = temp[11] = this->w_ambig;   // 4. 0 - sse2 region
     temp[12] = this->w_ambig;                                  // 5. ambig
+    /* AddC: the additive code's table, indexed by addc_row[s1] + s2 (see
+     * kswv512_addc_recode); it holds fr_val in the freed cells, so no
+     * per-cell blend runs. */
+    if (AddC)
+        for (int i = 0; i < 16; i++) temp[i] = this->addc_tbl[i];
 
     for (int i=0; i<16; i++) // for shuffle_epi8
         temp[i] += shift;
@@ -4837,6 +5188,10 @@ int kswv::kswv512_u8_impl(uint8_t seq1SoA[],
     static_assert(!Sgn || FScan, "the signed-domain body is an FScan body");
     const __m512i permS512 = _mm512_sub_epi8(permSft512, sft512);
     (void) permS512;
+    /* AddC: the per-row reference recode (kswv512_addc_recode). */
+    const __m512i addc_row512 = _mm512_broadcast_i32x4(
+        _mm_loadu_si128((const __m128i*)this->addc_row));
+    (void) addc_row512;
 
     /* u8-tier saturation guard (see kswv_u8_saturation_guard). The u8 admission
      * bound keeps every admitted pair safe; this catches a violating param set
@@ -4965,130 +5320,151 @@ int kswv::kswv512_u8_impl(uint8_t seq1SoA[],
      * epilogue below. */
     const bool qe_revscan = rescue_qe_revscan_enabled();
 
-    /* Per-row epilogue, shared by the one-row and two-row sweeps: close the
-     * final checkpoint block, Block I (the lagged rowMax store), Block II (gmax,
-     * te and the deferred query-end rescan) and the end-score / saturation exit
-     * update. It threads the cross-row state (pimax512, mask512, minsc_msk,
-     * gmax512, te, qe512, exit0), so it MUST run once per row in ascending row
-     * order; the DP cells read none of that state, which is what lets the
-     * two-row sweep compute both rows first and then run the two epilogues back
-     * to back, byte-identical to the one-row loop. EPI_HBASE + j * SIMD_WIDTH8
+    /* Per-row epilogue, shared by the one-row and two-row sweeps, in two parts.
+     * KSWV512_U8_EPI_FOLD closes the final checkpoint block, runs Block I (the
+     * lagged rowMax store), Block II (gmax, te) and the end-score / saturation
+     * exit update, and returns the lanes the row improved (EPI_ACT). It threads
+     * the cross-row state (pimax512, mask512, minsc_msk, gmax512, te, exit0),
+     * so it MUST run once per row in ascending row order; the DP cells read none
+     * of that state, which is what lets the two-row sweep compute both rows
+     * first and then fold them back to back, byte-identical to the one-row loop.
+     * KSWV512_U8_EPI_QE, the deferred query-end rescan, reads none of the folded
+     * state either and writes only qe512, so the two-row sweep runs it after both
+     * folds (see there). EPI_HBASE + j * SIMD_WIDTH8
      * holds the row's H at column j (H1 + SIMD_WIDTH8 for the one-row sweep and
      * a pair's row i+1, H0 for a pair's row i). The caller tests exit0. Besides its
  * arguments it reads and writes the enclosing kernel's per-batch state by name
  * (ncol, nblocks, h_zero, pimax512, mask512, minsc_msk, minsc512, gmax512, real_msk,
  * te512, te512_, qe512, exit0, rowMax, colIdx8, endsc512, cmax512, sft512,
  * zero512 and the Sgn template parameter). */
-#define KSWV512_U8_EPILOGUE(EPI_ROW, EPI_IMAX, EPI_BLOCKMAX, EPI_HBASE)         \
-    {                                                                           \
-        const int __row = (EPI_ROW);                                            \
-        __m512i __imax = (EPI_IMAX);                                            \
-        uint8_t *const __bmax = (EPI_BLOCKMAX);                                 \
-        const uint8_t *const __hbase = (EPI_HBASE);                             \
-        const __m512i __i512 = _mm512_set1_epi16(__row);                        \
-        /* Close the final (possibly partial) block; see kswv_neon_u8_impl. */  \
+#define KSWV512_U8_EPI_FOLD(EPI_ROW, EPI_IMAX, EPI_BLOCKMAX, EPI_ACT)       \
+    {                                                                       \
+        const int __row = (EPI_ROW);                                        \
+        __m512i __imax = (EPI_IMAX);                                        \
+        uint8_t *const __bmax = (EPI_BLOCKMAX);                             \
+        const __m512i __i512 = _mm512_set1_epi16((int16_t)__row);           \
+        /* Close the final (possibly partial) block; see kswv_neon_u8_impl. */ \
         _mm512_store_si512((__m512i *)(__bmax + ((ncol - 1) / QE_BLK) * SIMD_WIDTH8), \
-                           __imax);                                             \
-        /* Sgn: the row max back to the unsigned domain; the rescan compares    \
-         * against imax_h. */                                                   \
-        const __m512i imax_h = __imax;                                          \
-        if (Sgn) __imax = _mm512_xor_si512(__imax, h_zero);                     \
-                                                                                \
-        /* Block I */                                                           \
-        if (__row > 0)                                                          \
-        {                                                                       \
-            __mmask64 msk64 = _mm512_cmpgt_epu8_mask(__imax, pimax512);         \
-            msk64 |= mask512;                                                   \
-            pimax512 = _mm512_mask_blend_epi8(msk64, pimax512, zero512);        \
-            pimax512 = _mm512_mask_blend_epi8(minsc_msk, zero512, pimax512);    \
-            pimax512 = _mm512_mask_blend_epi8(exit0, zero512, pimax512);        \
-                                                                                \
+                           __imax);                                         \
+        /* Sgn: the row max back to the unsigned domain; the rescan          \
+         * (KSWV512_U8_EPI_QE) compares against the raw EPI_IMAX. */         \
+        if (Sgn) __imax = _mm512_xor_si512(__imax, h_zero);                 \
+                                                                            \
+        /* Block I */                                                       \
+        if (__row > 0)                                                      \
+        {                                                                   \
+            __mmask64 msk64 = _mm512_cmpgt_epu8_mask(__imax, pimax512);     \
+            msk64 |= mask512;                                               \
+            pimax512 = _mm512_mask_blend_epi8(msk64, pimax512, zero512);    \
+            pimax512 = _mm512_mask_blend_epi8(minsc_msk, zero512, pimax512); \
+            pimax512 = _mm512_mask_blend_epi8(exit0, zero512, pimax512);    \
+                                                                            \
             _mm512_store_si512((__m512i *) (rowMax + (__row-1)*SIMD_WIDTH8), pimax512); \
-            mask512 = ~msk64;                                                   \
-        }                                                                       \
-        pimax512 = __imax;                                                      \
-        minsc_msk = _mm512_cmpge_epu8_mask(__imax, minsc512);                   \
-        minsc_msk &= minsc_msk_a;                                               \
-                                                                                \
-        /* Block II: gmax, te */                                                \
-        __mmask64 cmp0 = _mm512_cmpgt_epu8_mask(__imax, gmax512);               \
-        cmp0 &= exit0 & real_msk;                                               \
-        gmax512 = _mm512_mask_blend_epi8(cmp0, gmax512, __imax);                \
-        te512 = _mm512_mask_blend_epi16((__mmask32)cmp0, te512, __i512);        \
+            mask512 = ~msk64;                                               \
+        }                                                                   \
+        pimax512 = __imax;                                                  \
+        minsc_msk = _mm512_cmpge_epu8_mask(__imax, minsc512);               \
+        minsc_msk &= minsc_msk_a;                                           \
+                                                                            \
+        /* Block II: gmax, te */                                            \
+        __mmask64 cmp0 = _mm512_cmpgt_epu8_mask(__imax, gmax512);           \
+        cmp0 &= exit0 & real_msk;                                           \
+        gmax512 = _mm512_mask_blend_epi8(cmp0, gmax512, __imax);            \
+        te512 = _mm512_mask_blend_epi16((__mmask32)cmp0, te512, __i512);    \
         te512_ = _mm512_mask_blend_epi16((__mmask32) (cmp0 >> SIMD_WIDTH16), te512_, __i512); \
-        /* Deferred query-end recovery over the QE_BLK checkpoints; see         \
-         * kswv_neon_u8_impl for the derivation. `found` and the per-block      \
-         * masks are k-regs here, so a block that holds no active lane's max    \
-         * costs one compare, one kandn and one kor. */                         \
-        if (cmp0 && qe_revscan)                                                 \
-        {                                                                       \
-            /* Backward column rescan (BWA3_RESCUE_QE_REVSCAN; see the note     \
-             * above rescue_qe_revscan_enabled). Inside a block the columns are  \
-             * scanned last to first with a compare masked by `newly` and a      \
+        (EPI_ACT) = cmp0;                                                   \
+        cmp0 = _mm512_cmpge_epu8_mask(gmax512, endsc512);                   \
+        cmp0 &= endsc_msk_a;                                                \
+                                                                            \
+        __m512i left512 = _mm512_adds_epu8(gmax512, sft512);                \
+        __mmask64 cmp2 = _mm512_cmpge_epu8_mask(left512, cmax512);          \
+                                                                            \
+        exit0 = (~(cmp0 | cmp2)) & exit0;                                   \
+    }
+
+    /* The deferred query-end rescan of one row for the lanes in EPI_NEED, which
+     * must be lanes the row improved (its EPI_ACT from KSWV512_U8_EPI_FOLD): reads
+     * the row's checkpoints EPI_BLOCKMAX, its H at EPI_HBASE and its raw (Sgn:
+     * signed-domain) row max EPI_IMAX, and blends qe512 for those lanes. */
+#define KSWV512_U8_EPI_QE(EPI_IMAX, EPI_BLOCKMAX, EPI_HBASE, EPI_NEED)      \
+    {                                                                       \
+        const __m512i imax_h = (EPI_IMAX);                                  \
+        const uint8_t *const __bmax = (EPI_BLOCKMAX);                       \
+        const uint8_t *const __hbase = (EPI_HBASE);                         \
+        const __mmask64 __need = (EPI_NEED);                                \
+        /* Deferred query-end recovery over the QE_BLK checkpoints; see     \
+         * kswv_neon_u8_impl for the derivation. `found` and the per-block  \
+         * masks are k-regs here, so a block that holds no active lane's max \
+         * costs one compare, one kandn and one kor. */                     \
+        if (__need && qe_revscan)                                           \
+        {                                                                   \
+            /* Backward column rescan (BWA3_RESCUE_QE_REVSCAN; see the note \
+             * above rescue_qe_revscan_enabled). Inside a block the columns are \
+             * scanned last to first with a compare masked by `newly` and a \
              * merge-masked load of the column index: the last write leaves each \
              * such lane at its FIRST column holding the max, the forward scan's \
-             * first hit, without its `got` mask. */                             \
-            __m512i iqe512 = _mm512_set1_epi8(-1);                              \
-            __mmask64 foundBlk = 0;                                             \
-            const uint8_t *colIdx = this->colIdx8;                              \
-            const int nblocks = (ncol + QE_BLK - 1) / QE_BLK;                   \
-            for (int b = 0; b < nblocks; b++) {                                 \
-                __mmask64 reached = _mm512_cmpeq_epu8_mask(                     \
+             * first hit, without its `got` mask. */                        \
+            __m512i iqe512 = _mm512_set1_epi8(-1);                          \
+            __mmask64 foundBlk = 0;                                         \
+            const uint8_t *colIdx = this->colIdx8;                          \
+            const int nblocks = (ncol + QE_BLK - 1) / QE_BLK;               \
+            for (int b = 0; b < nblocks; b++) {                             \
+                __mmask64 reached = _mm512_cmpeq_epu8_mask(                 \
                     _mm512_load_si512((__m512i *)(__bmax + b * SIMD_WIDTH8)), imax_h); \
-                __mmask64 newly = reached & ~foundBlk & cmp0;                   \
-                foundBlk |= reached;                                            \
-                if (newly) {                                                    \
-                    const int j0 = b * QE_BLK;                                  \
+                __mmask64 newly = reached & ~foundBlk & __need;             \
+                foundBlk |= reached;                                        \
+                if (newly) {                                                \
+                    const int j0 = b * QE_BLK;                              \
                     const int j1 = (j0 + QE_BLK < ncol) ? (j0 + QE_BLK) : ncol; \
-                    for (int j2 = j1 - 1; j2 >= j0; j2--) {                     \
+                    for (int j2 = j1 - 1; j2 >= j0; j2--) {                 \
                         const __mmask64 eq = _mm512_mask_cmpeq_epu8_mask(newly, \
                             _mm512_load_si512((__m512i *)(__hbase + j2 * SIMD_WIDTH8)), \
-                            imax_h);                                            \
-                        iqe512 = _mm512_mask_loadu_epi8(iqe512, eq,             \
-                            (const void *)(colIdx + j2 * SIMD_WIDTH8));          \
-                    }                                                           \
-                }                                                               \
-                if ((foundBlk & cmp0) == cmp0) break;                           \
-            }                                                                   \
-            qe512 = _mm512_mask_blend_epi8(cmp0, qe512, iqe512);                \
-        }                                                                       \
-        else if (cmp0)                                                          \
-        {                                                                       \
-            __m512i iqe512 = _mm512_set1_epi8(-1);                              \
-            __mmask64 foundBlk = 0;                                             \
-            const uint8_t *colIdx = this->colIdx8;                              \
-            const int nblocks = (ncol + QE_BLK - 1) / QE_BLK;                   \
-            for (int b = 0; b < nblocks; b++) {                                 \
-                __mmask64 reached = _mm512_cmpeq_epu8_mask(                     \
+                            imax_h);                                        \
+                        iqe512 = _mm512_mask_loadu_epi8(iqe512, eq,         \
+                            (const void *)(colIdx + j2 * SIMD_WIDTH8));     \
+                    }                                                       \
+                }                                                           \
+                if ((foundBlk & __need) == __need) break;                   \
+            }                                                               \
+            qe512 = _mm512_mask_blend_epi8(__need, qe512, iqe512);          \
+        }                                                                   \
+        else if (__need)                                                    \
+        {                                                                   \
+            __m512i iqe512 = _mm512_set1_epi8(-1);                          \
+            __mmask64 foundBlk = 0;                                         \
+            const uint8_t *colIdx = this->colIdx8;                          \
+            const int nblocks = (ncol + QE_BLK - 1) / QE_BLK;               \
+            for (int b = 0; b < nblocks; b++) {                             \
+                __mmask64 reached = _mm512_cmpeq_epu8_mask(                 \
                     _mm512_load_si512((__m512i *)(__bmax + b * SIMD_WIDTH8)), imax_h); \
-                __mmask64 newly = reached & ~foundBlk & cmp0;                   \
-                foundBlk |= reached;                                            \
-                if (newly) {                                                    \
-                    const int j0 = b * QE_BLK;                                  \
+                __mmask64 newly = reached & ~foundBlk & __need;             \
+                foundBlk |= reached;                                        \
+                if (newly) {                                                \
+                    const int j0 = b * QE_BLK;                              \
                     const int j1 = (j0 + QE_BLK < ncol) ? (j0 + QE_BLK) : ncol; \
-                    __mmask64 got = 0;                                          \
-                    for (int j2 = j0; j2 < j1; j2++) {                          \
-                        __mmask64 eq = _mm512_cmpeq_epu8_mask(                  \
+                    __mmask64 got = 0;                                      \
+                    for (int j2 = j0; j2 < j1; j2++) {                      \
+                        __mmask64 eq = _mm512_cmpeq_epu8_mask(              \
                             _mm512_load_si512((__m512i *)(__hbase + j2 * SIMD_WIDTH8)), \
-                            imax_h) & newly;                                    \
-                        iqe512 = _mm512_mask_blend_epi8(                        \
-                            eq & ~got, iqe512,                                  \
+                            imax_h) & newly;                                \
+                        iqe512 = _mm512_mask_blend_epi8(                    \
+                            eq & ~got, iqe512,                              \
                             _mm512_loadu_si512((const __m512i *)(colIdx + j2 * SIMD_WIDTH8))); \
-                        got |= eq;                                              \
-                    }                                                           \
-                }                                                               \
-                if ((foundBlk & cmp0) == cmp0) break;                           \
-            }                                                                   \
-            qe512 = _mm512_mask_blend_epi8(cmp0, qe512, iqe512);                \
-        }                                                                       \
-                                                                                \
-        cmp0 = _mm512_cmpge_epu8_mask(gmax512, endsc512);                       \
-        cmp0 &= endsc_msk_a;                                                    \
-                                                                                \
-        __m512i left512 = _mm512_adds_epu8(gmax512, sft512);                    \
-        __mmask64 cmp2 = _mm512_cmpge_epu8_mask(left512, cmax512);              \
-                                                                                \
-        exit0 = (~(cmp0 | cmp2)) & exit0;                                       \
+                        got |= eq;                                          \
+                    }                                                       \
+                }                                                           \
+                if ((foundBlk & __need) == __need) break;                   \
+            }                                                               \
+            qe512 = _mm512_mask_blend_epi8(__need, qe512, iqe512);          \
+        }                                                                   \
+    }
+    /* The whole epilogue of one row: fold, then its qe for every lane it
+     * improved. */
+#define KSWV512_U8_EPILOGUE(EPI_ROW, EPI_IMAX, EPI_BLOCKMAX, EPI_HBASE)     \
+    {                                                                       \
+        __mmask64 __act;                                                    \
+        KSWV512_U8_EPI_FOLD(EPI_ROW, EPI_IMAX, EPI_BLOCKMAX, __act)         \
+        KSWV512_U8_EPI_QE(EPI_IMAX, EPI_BLOCKMAX, EPI_HBASE, __act)         \
     }
 
     int i, limit = nrow;
@@ -5109,11 +5485,15 @@ int kswv::kswv512_u8_impl(uint8_t seq1SoA[],
              * the label fr_ref + 4; the cells score the decoded base codes. */
             const __m512i s1r_0 = _mm512_load_si512((__m512i *)(seq1SoA + i * SIMD_WIDTH8));
             const __m512i s1r_1 = _mm512_load_si512((__m512i *)(seq1SoA + (i + 1) * SIMD_WIDTH8));
-            const __m512i s1_0 = Cpg ? kswv512_cpg_decode_u8(s1r_0) : s1r_0;
-            const __m512i s1_1 = Cpg ? kswv512_cpg_decode_u8(s1r_1) : s1r_1;
+            /* AddC: the rows' additive codes (see kswv512_addc_recode). */
+            const __m512i s1_0 = Cpg ? kswv512_cpg_decode_u8(s1r_0)
+                               : AddC ? kswv512_addc_recode(s1r_0, addc_row512) : s1r_0;
+            const __m512i s1_1 = Cpg ? kswv512_cpg_decode_u8(s1r_1)
+                               : AddC ? kswv512_addc_recode(s1r_1, addc_row512) : s1r_1;
             /* Freed-cell targets, one per row (see the one-row sweep below). */
             __m512i freedval512, act0, act1;
-            if (HasFreed) {
+            (void) act0; (void) act1;
+            if (HasFreed && !AddC) {
                 const int lab_ = Cpg ? 4 : 0;
                 freedval512 = _mm512_set1_epi8((char)(Sgn ? fr_val : fr_val + shift));
                 act0 = kswv512_freed_target8(Cpg ? s1r_0 : s1_0, (int8_t)(fr_ref + lab_), fr_read,
@@ -5157,11 +5537,25 @@ int kswv::kswv512_u8_impl(uint8_t seq1SoA[],
             for (; j < ncol; j++)         KSWV_AVX512_U8_CELL_PAIR_FS(true, true, false)
 #undef KSWV_AVX512_U8_CELL_PAIR_FS
 
-            /* Row epilogues in row order: an exit at row i must stop before
-             * row i+1's, as in the one-row loop. */
-            KSWV512_U8_EPILOGUE(i, imax0, blockMax, H0)
-            if (exit0 == 0) { limit = i; i += 1; break; }
-            KSWV512_U8_EPILOGUE(i + 1, imax1, blockMax1, H1 + SIMD_WIDTH8)
+            /* Row folds in row order: an exit at row i must stop before row
+             * i+1's, as in the one-row loop. qe is read only at a lane's last
+             * improving row, so row i's column is rescanned only for the lanes
+             * row i+1 does not improve again (imp_r0 & ~imp_r1; row i+1's fold
+             * already excludes a lane row i stopped): for the others row i+1's
+             * column replaces it in qe512, as it did when both rows were
+             * rescanned. Row i's rescan reads only its own checkpoints
+             * (blockMax), its H (in place in H0, restored only after) and imax0,
+             * none of which row i+1's fold touches. On an exit after row i, row
+             * i+1 never folds, so row i is rescanned for every lane it improved. */
+            __mmask64 imp_r0, imp_r1;
+            KSWV512_U8_EPI_FOLD(i, imax0, blockMax, imp_r0)
+            if (exit0 == 0) {
+                KSWV512_U8_EPI_QE(imax0, blockMax, H0, imp_r0)
+                limit = i; i += 1; break;
+            }
+            KSWV512_U8_EPI_FOLD(i + 1, imax1, blockMax1, imp_r1)
+            KSWV512_U8_EPI_QE(imax0, blockMax, H0, imp_r0 & ~imp_r1)
+            KSWV512_U8_EPI_QE(imax1, blockMax1, H1 + SIMD_WIDTH8, imp_r1)
             if (exit0 == 0) { limit = i + 1; i += 2; break; }
             /* Restore the column -1 boundary the in-place store clobbered (H0[0]
              * held row i's column 0); after the swap this buffer is H1, then H0
@@ -5178,7 +5572,8 @@ int kswv::kswv512_u8_impl(uint8_t seq1SoA[],
         int j ;
         
         const __m512i s1r = _mm512_load_si512((__m512i *)(seq1SoA + (i + 0) * SIMD_WIDTH8));
-        s1 = Cpg ? kswv512_cpg_decode_u8(s1r) : s1r;   /* Cpg: see the two-row sweep */
+        s1 = Cpg ? kswv512_cpg_decode_u8(s1r)          /* Cpg: see the two-row sweep */
+           : AddC ? kswv512_addc_recode(s1r, addc_row512) : s1r;   /* AddC: likewise */
         imax512 = h_zero;
 
         /* Freed-cell override (issue 173, bisulfite OT/OB + TAPS neutral). s1 is
@@ -5194,7 +5589,8 @@ int kswv::kswv512_u8_impl(uint8_t seq1SoA[],
          * the mirror == primary so the second blend is idempotent. Both cells score
          * the same fr_val, so one freedval512 covers the folded target below. */
         __m512i freedval512, active_frread512;
-        if (HasFreed) {
+        (void) active_frread512;
+        if (HasFreed && !AddC) {
             const int lab_ = Cpg ? 4 : 0;   /* Cpg: the raw byte against fr_ref + 4 */
             freedval512 = _mm512_set1_epi8((char)(Sgn ? fr_val : fr_val + shift));
             active_frread512 = kswv512_freed_target8(Cpg ? s1r : s1, (int8_t)(fr_ref + lab_), fr_read,
@@ -5282,6 +5678,8 @@ int kswv::kswv512_u8_impl(uint8_t seq1SoA[],
         i += 1;
     } // for nrow
 #undef KSWV512_U8_EPILOGUE
+#undef KSWV512_U8_EPI_FOLD
+#undef KSWV512_U8_EPI_QE
 
     pimax512 = _mm512_mask_blend_epi8(mask512, pimax512, zero512);
     pimax512 = _mm512_mask_blend_epi8(minsc_msk, zero512, pimax512);
@@ -5303,13 +5701,12 @@ int kswv::kswv512_u8_impl(uint8_t seq1SoA[],
     _mm512_store_si512((__m512i *) te1, te512);
     _mm512_store_si512((__m512i *) (te1 + SIMD_WIDTH16), te512_);
     _mm512_store_si512((__m512i *) qe, qe512);
+    int te[SIMD_WIDTH8];   /* the te lanes as rows, up to 65534 */
+    for (int l = 0; l < SIMD_WIDTH8; l++) te[l] = kswv_te_row(te1[l]);
 
     int live = 0;
     for (int l=0; l<SIMD_WIDTH8 && (po_ind + l) < numPairs; l++) {
         int ind = po_ind + l;
-        int16_t *te;
-        if (i < SIMD_WIDTH16) te = te1;
-        else te = te1;
 #if !MAINY
         ind = p[l].regid;    // index of corr. aln
         if (phase) {
@@ -5365,12 +5762,12 @@ int kswv::kswv512_u8_impl(uint8_t seq1SoA[],
         kswv_score2_none(p, aln, po_ind, numPairs, SIMD_WIDTH8);
         return 1;
     }
-    int16_t low[SIMD_WIDTH8]  __attribute__((aligned(64)));
-    int16_t high[SIMD_WIDTH8] __attribute__((aligned(64)));
+    int low[SIMD_WIDTH8]  __attribute__((aligned(64)));
+    int high[SIMD_WIDTH8] __attribute__((aligned(64)));
     for (int j = 0; j < SIMD_WIDTH8; j++) {
         int val = (score[j] + qmax - 1) / qmax;
-        low[j]  = te1[j] - val;
-        high[j] = te1[j] + val;
+        low[j]  = te[j] - val;
+        high[j] = te[j] + val;
     }
 
     /* rowMax entries produced: i == limit on normal completion, and
@@ -5559,6 +5956,8 @@ void kswv::kswvBatchWrapper16(SeqPair *pairArray,
                 if(maxLen1 < sp.len1) maxLen1 = sp.len1;
                 if(maxLen2 < quant[j]) maxLen2 = quant[j];
             }
+            xassert(maxLen1 <= KSWV_MAX_LEN1, "kswv: reference window exceeds the kernel's row limit");
+            xassert(maxLen2 <= INT16_MAX, "kswv: padded query exceeds the kernel's column limit");
             x86_soa_pack_u16<SIMD_WIDTH16>((uint16_t *)mySeq1SoA, seq1p, len1a, len1a, maxLen1 + 1, 0xFFFF, 0xFFFF, AMBIG_, AMBR16);
             x86_soa_pack_u16<SIMD_WIDTH16>((uint16_t *)mySeq2SoA, seq2p, len2a, quant, maxLen2 + 1, DUMMY3, 0xFFFF, AMBIG_, AMBQ16);
 
@@ -5615,7 +6014,7 @@ void kswv::kswvBatchWrapper16(SeqPair *pairArray,
  * against the int16 lane (fscan_scoring_ok). */
 int kswv::kswv512_16(int16_t seq1SoA[],
                      int16_t seq2SoA[],
-                     int16_t nrow,
+                     int32_t nrow,
                      int16_t ncol,
                      SeqPair *p,
                      kswr_t *aln,
@@ -5641,7 +6040,7 @@ int kswv::kswv512_16(int16_t seq1SoA[],
 template<bool HasFreed, bool Cpg, bool FScan>
 int kswv::kswv512_16_impl(int16_t seq1SoA[],
                      int16_t seq2SoA[],
-                     int16_t nrow,
+                     int32_t nrow,
                      int16_t ncol,
                      SeqPair *p,
                      kswr_t *aln,
@@ -5651,7 +6050,8 @@ int kswv::kswv512_16_impl(int16_t seq1SoA[],
                      int phase)
 {
     int m_b, n_b;
-    int16_t minsc[SIMD_WIDTH16] = {0}, endsc[SIMD_WIDTH16] = {0};
+    int16_t minsc[SIMD_WIDTH16] __attribute__((aligned(64))) = {0};
+    int16_t endsc[SIMD_WIDTH16] __attribute__((aligned(64))) = {0};
     uint64_t *b;
     int limit = nrow;
     
@@ -5879,13 +6279,15 @@ int kswv::kswv512_16_impl(int16_t seq1SoA[],
     /******************* DP loop over *****************************/
     /*************** Partial output setting ***************/
     int16_t score[SIMD_WIDTH16] __attribute((aligned(64)));
-    int16_t te[SIMD_WIDTH16] __attribute((aligned(64)));
+    int16_t te1[SIMD_WIDTH16] __attribute((aligned(64)));
     int16_t qe[SIMD_WIDTH16] __attribute((aligned(64)));
-    int16_t low[SIMD_WIDTH16] __attribute((aligned(64)));
-    int16_t high[SIMD_WIDTH16] __attribute((aligned(64)));  
+    int low[SIMD_WIDTH16] __attribute((aligned(64)));
+    int high[SIMD_WIDTH16] __attribute((aligned(64)));
     _mm512_store_si512((__m512i *) score, gmax512); 
-    _mm512_store_si512((__m512i *) te, te512);
+    _mm512_store_si512((__m512i *) te1, te512);
     _mm512_store_si512((__m512i *) qe, qe512);
+    int te[SIMD_WIDTH16];   /* the te lanes as rows, up to 65534 */
+    for (int l = 0; l < SIMD_WIDTH16; l++) te[l] = kswv_te_row(te1[l]);
 
     int live = 0;
     for (int l=0; l<SIMD_WIDTH16 && (po_ind + l) < numPairs; l++) {

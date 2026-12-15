@@ -4,16 +4,23 @@
  * bwa-mem3's kstring.h (they share the KSTRING_H include guard). */
 #include "htslib/sam.h"
 #include "htslib/kstring.h"
+#include "htslib/hfile.h"
 
 #include "meth_bam.h"
 #include "bam_rec_scratch.h"
 #include "bam_writer.h"
 #include "cigar_util.h"
+#include "hts_output.h"
 #include "hts_periodic_sync.h"
 #include "meth_xm.h"
 #include "version.h"
 
+#include <cerrno>
+#include <climits>
 #include <cstdio>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <cstdlib>
 #include <cstring>
 
@@ -21,8 +28,31 @@
 struct meth_bam_writer_s {
     htsFile   *fp;
     sam_hdr_t *hdr;
-    hts_periodic_sync_t sync; /* see hts_periodic_sync.h */
+    int32_t   *tid_map;
+    int        n_index_contigs;
+    hts_periodic_sync_t sync; /* see hts_periodic_sync.h; off for SAM text and below BAM_SYNC_MIN_LEVEL */
+    int        tty;  /* the output is a terminal: SAM text keeps htslib's buffer */
 };
+
+/* Whether the output `path_or_dash` ("-": stdout) is a terminal. A path is only
+ * opened again (write-only, never created or truncated, O_NOCTTY so it never
+ * becomes the controlling terminal) when it names a character device; a device
+ * that allows one open at a time fails that open and reads as not a terminal.
+ * The descriptor htslib already holds would avoid the second open, but htslib
+ * has no public accessor for it, and treating every named path as not a
+ * terminal would keep the 1 MiB buffer (output shown late) on -o /dev/tty or
+ * -o /dev/stdout. */
+static int meth_output_is_tty(const char *path_or_dash)
+{
+    if (strcmp(path_or_dash, "-") == 0) return isatty(STDOUT_FILENO);
+    struct stat st;
+    if (stat(path_or_dash, &st) != 0 || !S_ISCHR(st.st_mode)) return 0;
+    const int fd = open(path_or_dash, O_WRONLY | O_NOCTTY);
+    if (fd < 0) return 0;
+    const int tty = isatty(fd);
+    close(fd);
+    return tty;
+}
 
 /* Declared in src/bwa.h (without extern "C"); match that linkage here. */
 extern char bwa_rg_id[256];
@@ -155,9 +185,21 @@ meth_bam_writer_t *meth_bam_writer_open(const char *path_or_dash,
                                         int compression_level,
                                         int n_bgzf_threads)
 {
-    if (path_or_dash == NULL || bns == NULL) return NULL;
+    /* A failure that is not an I/O error sets errno itself (EINVAL: a header that
+     * cannot be built; ENOMEM), so the caller's message never shows an errno a
+     * successful call left behind. `err` is what a `goto fail` reports. */
+    if (path_or_dash == NULL || bns == NULL) { errno = EINVAL; return NULL; }
     meth_bam_writer_t *w = (meth_bam_writer_t *)calloc(1, sizeof(*w));
-    if (w == NULL) return NULL;
+    if (w == NULL) { errno = ENOMEM; return NULL; }
+    int err = EINVAL;
+    w->n_index_contigs = bns->n_seqs;
+    char *primary_hdr = NULL;
+    if (bwa_hdr_primary_only) {
+        int dropped = 0, ah_kept = 0, failed = 0;
+        primary_hdr = bwa_drop_alt_sq(hdr_line, bns, &dropped, &ah_kept, &failed);
+        if (failed) { free(w); errno = EINVAL; return NULL; }
+        hdr_line = primary_hdr;
+    }
 
     if (compression_level < 0) compression_level = 0;
     if (compression_level > 9) compression_level = 9;
@@ -168,9 +210,16 @@ meth_bam_writer_t *meth_bam_writer_open(const char *path_or_dash,
     char mode[8];
     if (bam) snprintf(mode, sizeof(mode), "wb%d", compression_level);
     else     snprintf(mode, sizeof(mode), "w");
-    w->fp = hts_open(path_or_dash, mode);
-    if (w->fp == NULL) { free(w); return NULL; }
+    /* SAM text and BAM below BAM_SYNC_MIN_LEVEL are written without a forced
+     * sync, like plain SAM output (hts_output.h); compressed BAM is synced as
+     * the --bam writer's is: htslib's syncs, and the single-threaded writer's
+     * periodic sync (hts_periodic_sync.h). */
     hts_periodic_sync_init(&w->sync);
+    const int synced = bam && compression_level >= BAM_SYNC_MIN_LEVEL;
+    if (!synced) w->sync.off = 1;
+    w->fp = hts_open_output(path_or_dash, mode, synced);
+    if (w->fp == NULL) { const int e = errno; free(primary_hdr); free(w); errno = e; return NULL; }
+    if (!bam) w->tty = meth_output_is_tty(path_or_dash);
     /* BGZF compression thread pool (BAM container only; the text path does not
      * deflate). Ordered tpool -> byte-identical compressed stream vs serial.
      * Non-fatal if it fails; the writer stays serial, but warn so the user
@@ -183,7 +232,7 @@ meth_bam_writer_t *meth_bam_writer_open(const char *path_or_dash,
                 n_bgzf_threads);
 
     w->hdr = sam_hdr_init();
-    if (w->hdr == NULL) { hts_close(w->fp); free(w); return NULL; }
+    if (w->hdr == NULL) { err = ENOMEM; goto fail; }
 
     /* @HD — skip the default when the user's -H already supplies one, else
      * htslib would write two @HD lines (it does not de-dup @HD).
@@ -213,6 +262,7 @@ meth_bam_writer_t *meth_bam_writer_open(const char *path_or_dash,
     {
         kstring_t sq = {0, 0, NULL};
         for (int i = 0; i < bns->n_seqs; ++i) {
+            if (bwa_hdr_primary_only && bns->anns[i].is_alt) continue;
             sq.l = 0;                    /* reuse the buffer across contigs */
             if (bwa_format_sq_line(&sq, &bns->anns[i]) < 0) { free(sq.s); goto fail; }
             if (meth_append_sq_extra_tags(orig_idx_hdr_lines, bns->anns[i].name,
@@ -283,21 +333,109 @@ meth_bam_writer_t *meth_bam_writer_open(const char *path_or_dash,
         if (rc < 0) goto fail;
     }
 
-    if (sam_hdr_write(w->fp, w->hdr) < 0) goto fail;
+    if (bam_writer_build_tid_map(w->hdr, bns, &w->tid_map) < 0) { err = EINVAL; goto fail; }
+    if (sam_hdr_write(w->fp, w->hdr) < 0) { err = errno; goto fail; }
+    free(primary_hdr);
     return w;
 
 fail:
+    free(primary_hdr);
+    free(w->tid_map);
     sam_hdr_destroy(w->hdr);
     hts_close(w->fp);
     free(w);
+    errno = err;
     return NULL;
+}
+
+void meth_bam_writer_set_text_buffer(meth_bam_writer_t *w, long bytes)
+{
+    if (w == NULL || w->fp == NULL || w->tty || bytes <= 0 || bytes > INT_MAX) return;
+    if (w->fp->format.format != sam || w->fp->format.compression != no_compression) return;
+    /* hfile_set_blksize refuses (and htslib logs a warning) a size below what the
+     * buffer holds, but nothing is buffered here: sam_hdr_write hflush()es the SAM
+     * text header it writes, so this always applies. */
+    hts_set_opt(w->fp, HTS_OPT_BLOCK_SIZE, (int)bytes);
 }
 
 int meth_bam_writer_write(meth_bam_writer_t *w, bam1_t *b)
 {
     if (w == NULL || b == NULL) return -1;
+    /* Records retain original RIDs through XM and provenance construction. */
+    if (w->tid_map != NULL && bam_writer_apply_tid_map(b, w->tid_map, w->n_index_contigs) < 0)
+        return -1;
     if (sam_write1(w->fp, w->hdr, b) < 0) return -1;
     return hts_periodic_sync(&w->sync, w->fp);
+}
+
+int meth_bam_writer_preformat_ok(const meth_bam_writer_t *w)
+{
+    return w != NULL && w->fp != NULL && w->fp->format.format == sam
+        && w->fp->format.compression == no_compression && !w->fp->is_bgzf
+        && w->fp->state == NULL;
+}
+
+namespace {
+/* A thread's scratch kstring, freed when the thread exits (as meth_xm.cpp's). */
+struct meth_fmt_scratch_t {
+    kstring_t buf{0, 0, nullptr};
+    ~meth_fmt_scratch_t() { free(buf.s); }
+};
+}
+
+int meth_bam_format_group(const meth_bam_writer_t *w, bseq1_t *s, int n)
+{
+    /* One record's text, as sam_write1 builds it for an unthreaded text file
+     * (sam_format1, then '\n'), and the group's text so far. Both are reused
+     * by this thread for every group, so their growth slack is paid once per
+     * thread; the text the batch holds until the write step is copied out at
+     * its exact size, in one block for the whole group. */
+    static thread_local meth_fmt_scratch_t line_scratch, acc_scratch;
+    kstring_t &line = line_scratch.buf, &acc = acc_scratch.buf;
+    bam1_t *small[8];
+    int total = 0;
+    for (int k = 0; k < n; ++k) total += s[k].n_bams;
+    if (total == 0) return 0;
+    bam1_t **group = small;
+    if (total > (int)(sizeof(small) / sizeof(small[0]))) {
+        group = (bam1_t **)malloc((size_t)total * sizeof(bam1_t *));
+        if (group == NULL) return -1;
+    }
+    int idx = 0;
+    for (int k = 0; k < n; ++k)
+        for (int j = 0; j < s[k].n_bams; ++j) group[idx++] = (bam1_t *)s[k].bams[j];
+    meth_bam_group_propagate_qcfail(group, total);
+    int rc = 0;
+    acc.l = 0;
+    for (idx = 0; idx < total; ++idx) {
+        /* As meth_bam_writer_write: records carry original-reference IDs, which
+         * under --alt-project primary must be mapped to the output header's
+         * before sam_format1 looks up the names. */
+        if (rc == 0 && w->tid_map != NULL
+            && bam_writer_apply_tid_map(group[idx], w->tid_map, w->n_index_contigs) < 0)
+            rc = -1;
+        if (rc == 0 && (sam_format1(w->hdr, group[idx], &line) < 0 || kputc('\n', &line) < 0
+                        || kputsn(line.s, line.l, &acc) < 0))
+            rc = -1;
+        bam_writer_free(group[idx]);
+    }
+    for (int k = 0; k < n; ++k) s[k].n_bams = 0;
+    if (group != small) free(group);
+    if (rc != 0) return rc;
+    /* The group's records are written back to back in record order, so the
+     * first read carries the whole group's text and the others none. */
+    char *t = (char *)malloc(acc.l + 1);
+    if (t == NULL) return -1;
+    memcpy(t, acc.s, acc.l + 1);
+    s[0].sam = t;
+    s[0].l_sam = acc.l <= UINT32_MAX ? (uint32_t)acc.l : 0;
+    return 0;
+}
+
+int meth_bam_writer_write_text(meth_bam_writer_t *w, const char *text, size_t len)
+{
+    if (w == NULL || w->fp == NULL) return -1;
+    return hwrite(w->fp->fp.hfile, text, len) == (ssize_t)len ? 0 : -1;
 }
 
 int meth_bam_writer_close(meth_bam_writer_t *w)
@@ -309,6 +447,7 @@ int meth_bam_writer_close(meth_bam_writer_t *w)
         if (hts_close(w->fp) < 0) rc = -1;
         w->fp = NULL;
     }
+    free(w->tid_map);
     free(w);
     return rc;
 }
@@ -501,6 +640,7 @@ int meth_mem_aln_to_bam(bam1_t *b,
     /* Chimera QC + set-as-failed applied here so group propagation upstream
      * only scans flags. */
     uint8_t mapq = p.mapq;
+    int qc_ceiling = 0; // chimera QC capped this record's MAPQ at 1 (YQ:i takes the same ceiling)
     int mapped = !(flag16 & 0x4) && direction != 0;
     if (mapped) {
         if (opt->meth_set_as_failed != 0 && opt->meth_set_as_failed == direction) {
@@ -512,6 +652,7 @@ int meth_mem_aln_to_bam(bam1_t *b,
                 flag16 |= 0x200;
                 flag16 &= ~0x2;
                 if (mapq > 1) mapq = 1;
+                qc_ceiling = 1;
             }
         }
     }
@@ -614,6 +755,19 @@ int meth_mem_aln_to_bam(bam1_t *b,
     if (p.sub >= 0) {
         int32_t xs = (int32_t)p.sub;
         if (bam_aux_append(b, "XS", 'i', sizeof(xs), (const uint8_t *)&xs) < 0) return -1;
+    }
+    if (p.yq1) { // --meth-mapq conversion-blind (only under --meth): the MAPQ without the cap
+        // under the same chimera-QC ceiling as the emitted MAPQ; only when still above it
+        int32_t yq = (int32_t)p.yq1 - 1;
+        if (qc_ceiling && yq > 1) yq = 1;
+        if (yq > (int32_t)mapq && bam_aux_append(b, "YQ", 'i', sizeof(yq), (const uint8_t *)&yq) < 0) return -1;
+    }
+    if (p.alt_source_rid_plus1 > 0 && !(flag16 & BAM_FUNMAP)) {
+        const char *source = bns->anns[p.alt_source_rid_plus1 - 1].name;
+        if (bam_aux_append(b, "XL", 'Z', (int)strlen(source) + 1, (const uint8_t *)source) < 0) return -1;
+    }
+    if (p.OA != NULL) {
+        if (bam_aux_append(b, "OA", 'Z', (int)strlen(p.OA) + 1, (const uint8_t *)p.OA) < 0) return -1;
     }
     if (bwa_rg_id[0]) {
         if (bam_aux_append(b, "RG", 'Z', (int)strlen(bwa_rg_id) + 1, (const uint8_t *)bwa_rg_id) < 0) return -1;

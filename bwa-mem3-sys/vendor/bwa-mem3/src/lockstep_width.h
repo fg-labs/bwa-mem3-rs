@@ -6,21 +6,45 @@
 
 /* Phase-2 SMEM lockstep width.
  *
- * SMEM_LOCKSTEP_N is three things at once: the compile-time default, the
- * regression floor for the runtime auto-tune (the startup probe may only
- * RAISE the width, never pick below this), and the enable guard
- * (`#if SMEM_LOCKSTEP_N > 1`) that selects the lockstep driver over the
- * scalar path at build time. Overridable at build time (a `-D` on the
+ * SMEM_LOCKSTEP_N is two things: the compile-time default (the floor of every
+ * host default, and the width of a binary that never resolves one), and the
+ * enable guard (`#if SMEM_LOCKSTEP_N > 1`) that selects the lockstep driver
+ * over the scalar path at build time. The opt-in startup probe has its own
+ * floor, SMEM_LOCKSTEP_PROBE_MIN below. Overridable at build time (a `-D` on the
  * command line wins over this default). See getSMEMsOnePosOneThread_lockstep
- * in FMI_search.cpp for the driver this width feeds. */
+ * in FMI_search.cpp for the driver this width feeds.
+ *
+ * Every build except Apple silicon (Arm macOS) compiles in 10, the floor, and
+ * raises it to 12 through the host default (BWA3_HOST_SMEM_LOCKSTEP_N below) on
+ * every host except Intel, which runs at 10, and AMD Zen 5, which runs at 32.
+ * Apple silicon keeps 16, which was not measured narrower. Only Linux hosts
+ * were measured (below); other non-Apple builds take the same defaults. hg38, 5M-pair WGS slice (HG00096),
+ * -t 16, clang 19, paired interleaved reps, user+sys vs width 16 (negative =
+ * faster; PE / SE / chr21 PE at -t 8):
+ *   Graviton4   neon      width 12: -0.12% (6/6 reps) / -0.03% / -0.11%
+ *   EPYC 9R14   avx512bw  width 12: -0.67% (7/8) / -0.40% / -0.43% (7/8)
+ *   EPYC 9R14   avx2      width 12: -0.01% / -0.34% / -0.66%
+ *   EPYC 7R13   avx2      width 12: -0.20% / -0.05% / -0.80%
+ *   Xeon 8488C  avx512bw  width 10: -0.86% (6/6) / -0.99% (6/6) / -0.11% (5/6)
+ * Width 10 lost cells on the other hosts (Graviton4 chr21 +0.11%, EPYC 7R13
+ * chr21 +0.36%, EPYC 9R14 avx2 SE +0.38%) and width 12 lost Intel's chr21
+ * (+0.1..+0.25% over 12 reps), hence the per-CPU split. Width 24 was slower on
+ * every host. Width is byte-identical by contract (batching only). */
 #ifndef SMEM_LOCKSTEP_N
+/* Set only when the build takes this default (no -DSMEM_LOCKSTEP_N), so a test
+ * can pin the shipped value without failing a valid -D override. */
+#define SMEM_LOCKSTEP_N_IS_BUILD_DEFAULT 1
+#if defined(__APPLE__) && defined(__aarch64__)
 #define SMEM_LOCKSTEP_N 16
+#else
+#define SMEM_LOCKSTEP_N 10
+#endif
 #endif
 
 /* Upper bound on the runtime width. Sizes the driver's on-stack slot array
  * (BatchSlot slots[SMEM_LOCKSTEP_N_MAX]) and caps the value the startup
  * memory-level-parallelism probe may select. Raise only in step with the
- * stack-array cost (168 B per slot). */
+ * stack-array cost (176 B per slot). */
 #ifndef SMEM_LOCKSTEP_N_MAX
 #define SMEM_LOCKSTEP_N_MAX 64
 #endif
@@ -32,7 +56,7 @@
  * out of bounds, so reject it at compile time rather than miscompile.
  *
  * The upper bound is a STORAGE-safe cap, not merely INT32_MAX: both the
- * driver's BatchSlot slots[SMEM_LOCKSTEP_N_MAX] (168 B/slot, FMI_search.cpp)
+ * driver's BatchSlot slots[SMEM_LOCKSTEP_N_MAX] (176 B/slot, FMI_search.cpp)
  * and the probe's uint64_t cur[SMEM_LOCKSTEP_N_MAX] (8 B/slot, lockstep_width.cpp)
  * are fixed-size STACK arrays sized by this bound. An INT32_MAX bound is
  * representable in int32_t but would demand a multi-gigabyte stack frame and
@@ -42,6 +66,29 @@
 #define SMEM_LOCKSTEP_N_MAX_CAP 256
 #if !(SMEM_LOCKSTEP_N >= 1 && SMEM_LOCKSTEP_N <= SMEM_LOCKSTEP_N_MAX && SMEM_LOCKSTEP_N_MAX <= SMEM_LOCKSTEP_N_MAX_CAP)
 #error "require 1 <= SMEM_LOCKSTEP_N <= SMEM_LOCKSTEP_N_MAX <= SMEM_LOCKSTEP_N_MAX_CAP (256; stack-array storage-safe)"
+#endif
+
+/* Floor of the opt-in startup probe (BWA3_SMEM_LOCKSTEP_PROBE): the probe's
+ * width is clamped to [SMEM_LOCKSTEP_PROBE_MIN, SMEM_LOCKSTEP_N_MAX]. 16, the
+ * compile-time default the probe was built against, or SMEM_LOCKSTEP_N when a
+ * build raises that higher (SMEM_LOCKSTEP_N_MAX when a build caps the width
+ * below 16); so the per-CPU host defaults below did not change the probe (it
+ * still never picks below 16, nor below a raised compile-time default). Overridable with -D (kept within [SMEM_LOCKSTEP_N,
+ * SMEM_LOCKSTEP_N_MAX] by the check below). */
+#ifndef SMEM_LOCKSTEP_PROBE_MIN
+/* Set only when the build takes this default (no -DSMEM_LOCKSTEP_PROBE_MIN),
+ * so a test can pin the shipped floor without failing a valid -D override. */
+#define SMEM_LOCKSTEP_PROBE_MIN_IS_BUILD_DEFAULT 1
+#if SMEM_LOCKSTEP_N > 16
+#define SMEM_LOCKSTEP_PROBE_MIN SMEM_LOCKSTEP_N
+#elif SMEM_LOCKSTEP_N_MAX < 16
+#define SMEM_LOCKSTEP_PROBE_MIN SMEM_LOCKSTEP_N_MAX
+#else
+#define SMEM_LOCKSTEP_PROBE_MIN 16
+#endif
+#endif
+#if !(SMEM_LOCKSTEP_PROBE_MIN >= SMEM_LOCKSTEP_N && SMEM_LOCKSTEP_PROBE_MIN <= SMEM_LOCKSTEP_N_MAX)
+#error "require SMEM_LOCKSTEP_N <= SMEM_LOCKSTEP_PROBE_MIN <= SMEM_LOCKSTEP_N_MAX"
 #endif
 
 /* Third-pass (bwtSeedStrategy) re-seeding lockstep WIDTH -- how many reads'
@@ -56,11 +103,32 @@
  * (~-0.8%), and Apple M3 Ultra (~-2.2%, still improving) and M2 Max (flat, no
  * regression). So 24 is a win or neutral everywhere and the portable default;
  * the prior compile-time 8 was under-tuned on every architecture. Hosts that
- * want more (SPR, M3 Ultra) are served by BWA3_BWTSEED_LOCKSTEP_N or a host-tuned
- * default (AMD Zen 5 gets 32; see "Host-tuned default widths" below). Byte-identical across widths (batching only; the bwtseed lockstep
- * parity harness pins the emission order). */
+ * want more (SPR) are served by BWA3_BWTSEED_LOCKSTEP_N or a host-tuned default
+ * (AMD Zen 5 gets 32 at run time; see "Host-tuned default widths" below), and
+ * Apple silicon builds (Arm macOS) default to 48 at compile time. Byte-identical
+ * across widths (batching only; the bwtseed lockstep parity harness pins the
+ * emission order).
+ *
+ * Apple silicon's 48 (NEON; hg38, 5M-read WGS slice of 150 bp reads, interleaved
+ * reps, user+sys vs 24, alignment records identical): M5 Ultra -t 16, 6 reps:
+ * single-end -0.29% (4/6 reps faster), paired-end -0.13% (5/6), wall -0.18% /
+ * -0.17%; M3 Ultra -t 14: single-end -0.21% (8/8), paired-end -0.29% (2/2); M2
+ * Max -t 6 (a busy laptop): single-end -0.63% (7/8), paired-end -0.05%, within
+ * its noise. An earlier, more contended M3 Ultra run had read paired-end +0.9%,
+ * which did not reproduce. Peak RSS was unchanged on these short-read workloads.
+ * The bwtSeed match buffer a worker keeps grows with width x the batch's longest
+ * read, so on long reads (tens of kb and up) 48 holds about twice the scratch of
+ * 24: pin BWA3_BWTSEED_LOCKSTEP_N lower there if memory is tight. Every other
+ * build keeps 24, and its preprocessed source is unchanged. */
 #ifndef BWTSEED_LOCKSTEP_N
+/* Set only when the build takes this default (no -DBWTSEED_LOCKSTEP_N), so a
+ * test can pin the shipped value without failing a valid -D override. */
+#define BWTSEED_LOCKSTEP_N_IS_BUILD_DEFAULT 1
+#if defined(__APPLE__) && defined(__aarch64__)
+#define BWTSEED_LOCKSTEP_N 48
+#else
 #define BWTSEED_LOCKSTEP_N 24
+#endif
 #endif
 /* Upper bound on the runtime width; sizes the driver's on-stack
  * BwtSeedSlot slots[BWTSEED_LOCKSTEP_N_MAX] array and caps any pin/calibration. */
@@ -82,10 +150,11 @@ extern "C" {
  * (not written) on the seeding hot path. */
 extern int32_t g_smem_lockstep_n;
 
-/* Clamp a raw memory-level-parallelism estimate to the usable width range
- * [SMEM_LOCKSTEP_N, SMEM_LOCKSTEP_N_MAX]. A non-positive estimate (a probe
- * that failed to measure) returns the floor. The floor is what guarantees the
- * auto-tune never selects a width below the shipped default. */
+/* Clamp a raw memory-level-parallelism estimate to the probe's width range
+ * [SMEM_LOCKSTEP_PROBE_MIN, SMEM_LOCKSTEP_N_MAX]. A non-positive estimate (a
+ * probe that failed to measure) returns the floor. The floor (16 unless a build
+ * raises SMEM_LOCKSTEP_N above it) keeps the opt-in probe where it was before
+ * the per-CPU host defaults: it never picks below 16. */
 int32_t bwa3_lockstep_width_from_probe(int32_t raw_mlp);
 
 /* Classify a BWA3_SMEM_LOCKSTEP_N override (env may be NULL/empty) WITHOUT
@@ -94,8 +163,9 @@ int32_t bwa3_lockstep_width_from_probe(int32_t raw_mlp);
  *        integer override (it MAY sit below the floor, an explicit operator/gate
  *        escape hatch); the caller skips the probe and uses this;
  *     0  env is unset or empty -- no override; the caller probes if
- *        BWA3_SMEM_LOCKSTEP_PROBE is set, else uses the host default (the
- *        compile-time default, or the host-tuned value on AMD Zen 5);
+ *        BWA3_SMEM_LOCKSTEP_PROBE is set, else uses the host default (32 on
+ *        AMD Zen 5, the compile-time SMEM_LOCKSTEP_N on Intel,
+ *        BWA3_HOST_SMEM_LOCKSTEP_N on every other host);
  *    -1  env is set but malformed, non-positive, or overflowed -- an invalid
  *        override; the caller reports it and resolves it as if unset.
  * Pure and side-effect-free (emits no diagnostic), so it is unit-testable; the
@@ -133,19 +203,22 @@ int32_t bwa3_measure_mlp(const void *base, int64_t n_blocks,
 /* ---- Host-tuned default widths ----------------------------------------------
  *
  * With no env pin and no opt-in probe, both lockstep widths fall back to a
- * per-host default. Every host gets the compile-time SMEM_LOCKSTEP_N /
- * BWTSEED_LOCKSTEP_N except AMD Zen 5, which gets 32 / 32. Zen 5 is matched by
+ * per-host default. The bwtSeed width is the compile-time BWTSEED_LOCKSTEP_N
+ * (48 on Apple silicon builds, 24 elsewhere) on every host except AMD Zen 5
+ * (32). The SMEM width is 32 on AMD Zen 5, the compile-time SMEM_LOCKSTEP_N on
+ * Intel, and BWA3_HOST_SMEM_LOCKSTEP_N (12) on every other host (see
+ * SMEM_LOCKSTEP_N for the measurements). Zen 5 is matched by
  * vendor, family AND model: AMD family 1Ah also holds Zen 6, so the family alone
  * is not enough. The model ranges follow the Linux kernel's Zen generation table
  * (bsp_init_amd, arch/x86/kernel/cpu/amd.c): family 1Ah models 00h-2Fh, 40h-4Fh,
  * 60h-7Fh and D0h-D7h are Zen 5; 50h-5Fh, 80h-AFh, C0h-CFh and D8h-EFh are Zen 6.
- * Zen 6 and every unlisted family-1Ah model keep the compile-time defaults (not
- * measured). Zen 5c shares the Zen 5 ranges, so it gets 32 / 32 (also not
- * measured).
+ * Zen 6 and every unlisted family-1Ah model get every other host's widths (the
+ * compile-time bwtSeed width and BWA3_HOST_SMEM_LOCKSTEP_N; not measured).
+ * Zen 5c shares the Zen 5 ranges, so it gets 32 / 32 (also not measured).
  *
  * Measured whole-aligner wall, 5M-pair WGS (HG00096) and WES (HG00100) slices,
  * hg38, -t 16 on 16 cores without SMT, clang 19, paired interleaved reps, the
- * 32/32 host default vs the 16/24 default build (negative = faster):
+ * 32/32 host default vs the then 16/24 default build (negative = faster):
  *   AMD Zen 5   m8a.4xlarge  avx512bw  WGS -1.26 +/- 0.16% (12 reps)  WES -1.59 +/- 0.48% (12 reps)
  * An earlier sweep pinning the widths through the env vars measured the same
  * pair at WGS -1.44 +/- 0.29% and WES -1.22 +/- 0.28% (10 reps each), and found
@@ -154,8 +227,9 @@ int32_t bwa3_measure_mlp(const void *base, int64_t n_blocks,
  *   AMD Zen 4   m7a.4xlarge  avx512bw  SMEM 24: WGS +0.4%, SMEM 32: WGS +0.7% (6 reps, within noise)
  *   Graviton4   m8g.4xlarge  neon      WGS flat from SMEM 16 to 32; WES best at 16/24
  * so the default is keyed on the CPU, not on x86 or the SIMD tier. Intel was not
- * measured. Width is byte-identical by contract (batching only), so this is
- * purely a scheduling choice.
+ * measured at 32 (its narrower SMEM width is measured above, at SMEM_LOCKSTEP_N).
+ * Width is byte-identical by contract (batching only), so this is purely a
+ * scheduling choice.
  *
  * Precedence, highest first: an explicit BWA3_SMEM_LOCKSTEP_N /
  * BWA3_BWTSEED_LOCKSTEP_N pin, then (SMEM only) the opt-in startup probe, then
@@ -167,7 +241,7 @@ int32_t bwa3_measure_mlp(const void *base, int64_t n_blocks,
  *
  * Memory: each worker thread keeps grow-only lockstep scratch proportional to
  * width x max read length (SMEM: two SMEM buffers per slot; bwtSeed: one), so
- * on Zen 5 that scratch is 2x (SMEM) and 4/3x (bwtSeed) the 16/24 default. It
+ * on Zen 5 that scratch is 8/3x (SMEM) and 4/3x (bwtSeed) the Linux 12/24 default. It
  * is small for short reads; for very long reads, pin BWA3_SMEM_LOCKSTEP_N /
  * BWA3_BWTSEED_LOCKSTEP_N lower to cap it. */
 #ifndef BWA3_ZEN5_SMEM_LOCKSTEP_N
@@ -176,25 +250,28 @@ int32_t bwa3_measure_mlp(const void *base, int64_t n_blocks,
 #ifndef BWA3_ZEN5_BWTSEED_LOCKSTEP_N
 #define BWA3_ZEN5_BWTSEED_LOCKSTEP_N 32
 #endif
+/* SMEM host default for every host that is neither AMD Zen 5 nor Intel. */
+#ifndef BWA3_HOST_SMEM_LOCKSTEP_N
+#define BWA3_HOST_SMEM_LOCKSTEP_N 12
+#endif
 
 /* Host-tuned default widths for a given CPU identity (vendor, display family,
- * display model; see bwa3_host_cpu_identity in simd_dispatch.h), clamped to
- * [compile-time default, *_LOCKSTEP_N_MAX]. Return the compile-time default for
- * every host without a tuned value. Pure, so the policy is unit-testable with
- * an injected identity. */
-int32_t bwa3_smem_host_default_width(int is_amd, uint32_t family, uint32_t model);
+ * display model; see bwa3_host_cpu_identity in simd_dispatch.h; is_intel from
+ * bwa3_host_cpu_is_intel), clamped to [compile-time default, *_LOCKSTEP_N_MAX].
+ * Pure, so the policy is unit-testable with an injected identity. */
+int32_t bwa3_smem_host_default_width(int is_amd, int is_intel, uint32_t family, uint32_t model);
 int32_t bwa3_bwtseed_host_default_width(int is_amd, uint32_t family, uint32_t model);
 
 /* Where a resolved lockstep width came from (for the -v 3 startup log). */
 enum {
     BWA3_LOCKSTEP_WIDTH_SRC_DEFAULT = 0,  /* compile-time default */
-    BWA3_LOCKSTEP_WIDTH_SRC_HOST    = 1,  /* host-tuned default (AMD Zen 5) */
+    BWA3_LOCKSTEP_WIDTH_SRC_HOST    = 1,  /* host-tuned default (per CPU) */
     BWA3_LOCKSTEP_WIDTH_SRC_PROBE   = 2,  /* opt-in startup MLP probe (SMEM only) */
     BWA3_LOCKSTEP_WIDTH_SRC_ENV     = 3   /* explicit env pin */
 };
 
-/* Log label of a BWA3_LOCKSTEP_WIDTH_SRC_* value: "default", "host default: AMD
- * Zen 5", "startup probe", "env pin"; any other value returns "default". */
+/* Log label of a BWA3_LOCKSTEP_WIDTH_SRC_* value: "default", "host default",
+ * "startup probe", "env pin"; any other value returns "default". */
 const char *bwa3_lockstep_width_source_name(int src);
 
 /* Source of the installed g_smem_lockstep_n / g_bwtseed_lockstep_n, recorded by
@@ -210,8 +287,9 @@ int bwa3_bwtseed_lockstep_n_source(void);
  *      the width for this host. Truthy opt-in (bwa3_lockstep_probe_enabled): any
  *      value other than unset, empty, or "0" enables it, so unset the variable
  *      (or set it to 0) to disable -- BWA3_SMEM_LOCKSTEP_PROBE=0 does NOT enable.
- *   3. the host default (bwa3_smem_host_default_width): the host-tuned value
- *      on AMD Zen 5 (32), else the compile-time SMEM_LOCKSTEP_N. Also the
+ *   3. the host default (bwa3_smem_host_default_width): 32 on AMD Zen 5, the
+ *      compile-time SMEM_LOCKSTEP_N on Intel, BWA3_HOST_SMEM_LOCKSTEP_N on
+ *      every other host. Also the
  *      fallback when the opted-in probe cannot measure (returns 0).
  * The probe is OPT-IN: it costs a startup pass and picks the per-access latency
  * knee, which sits at or below the whole-aligner wall optimum (on Zen 5 it picked
@@ -278,9 +356,9 @@ int32_t bwa3_bwtseed_width_parse_env(const char *env);
 
 /* Resolve and install g_bwtseed_lockstep_n once (idempotent). Resolution order:
  * BWA3_BWTSEED_LOCKSTEP_N pin -> host default (bwa3_bwtseed_host_default_width:
- * 32 on AMD Zen 5, else the compile-time BWTSEED_LOCKSTEP_N, 24). Call
- * before the seeding workers spawn; an invalid env value is reported to stderr and
- * resolved as if unset. */
+ * 32 on AMD Zen 5, else the compile-time BWTSEED_LOCKSTEP_N: 48 on Apple silicon,
+ * 24 elsewhere). Call before the seeding workers spawn; an invalid env value is
+ * reported to stderr and resolved as if unset. */
 void bwa3_init_bwtseed_lockstep_width(void);
 
 /* Classify a BWA3_BWTSEED_LOCKSTEP override (env may be NULL/empty) without
@@ -296,6 +374,95 @@ int32_t bwa3_bwtseed_lockstep_parse_env(const char *env);
  * single place it is written down). An invalid env value is reported (ERROR to
  * stderr). Call on the main thread before the seeding workers spawn. */
 void bwa3_init_bwtseed_lockstep(void);
+
+/* ---- third-pass bwtseed walks: right-to-left start --------------------------
+ *
+ * A third-pass walk whose first minSeedLen bases are ACGT can find their
+ * interval right to left (the jump-table entry of the last jd bases, then
+ * minSeedLen - jd k-only backward steps) instead of forward, and walks forward
+ * only when that interval still has max_intv rows or more (bsd_plan_jump in
+ * FMI_search.cpp). Same seeds in (rid, m, n, k, s) either way; a seed it ends
+ * with carries a stale l, which nothing after seeding reads. Lockstep driver
+ * only; the scalar driver always walks forward.
+ *
+ * Host default (bwa3_bwtseed_bwd_start_host_default), from same-binary on/off
+ * runs (clang 19.1.7, x86 functions aligned to 64 bytes; hg38 5M-read WGS slice
+ * PE and SE at -t 16, chr21 real PE at -t 8; 6-12 reps; user+sys CPU; per-cell
+ * numbers in docs/src/whats-different/performance.md):
+ *   - compact layout (--compact-occ): on for every CPU (macOS: see below).
+ *     hg38 PE / SE: Intel Sapphire Rapids -0.18 / -0.25%, Graviton 4 -0.18 /
+ *     -0.25%, Zen 4 -0.10 / -0.29%, Zen 3 +0.02 / -0.41%, Zen 4 forced to
+ *     AVX2 +0.11 / +0.58%; chr21 real reads 1.1% (Graviton 4) to 2.9% less.
+ *   - default layout: on for Intel, aarch64 (Graviton 4) and AMD at the
+ *     AVX2 or AVX-512BW tier (Zen 3; Zen 4, Zen 5 native or forced to AVX2 with
+ *     BWAMEM3_FORCE_TIER); off for AMD below AVX2 (not measured) and for any
+ *     other x86 vendor.
+ *   - macOS: on for Apple silicon on both layouts (hg38 5M-read WGS slice SE
+ *     and PE, -t 16 on an M5 Ultra and -t 14 on an M3 Ultra: M5 default layout
+ *     0.9% / 0.6% less CPU, compact 0.4% / 0.2%; the M3 agrees, more noisily);
+ *     off on an Intel Mac, which has not been measured.
+ * The vendor and tier rules carry each measured CPU over, unmeasured, to the
+ * rest of its vendor and tier (other Intel generations, other 64-bit Arm
+ * cores, other AMD families at the same tier).
+ * BWA3_BWTSEED_BWD_START=0/1 overrides all of it. */
+
+/* 1 when built for macOS (where the start defaults on only for Apple silicon), else 0. */
+#if defined(__APPLE__)
+#define BWA3_BWD_START_HOST_IS_APPLE 1
+#else
+#define BWA3_BWD_START_HOST_IS_APPLE 0
+#endif
+
+/* Runtime switch read by bwtSeedStrategyAllPosOneThread_lockstep: nonzero
+ * selects the driver instantiation with the right-to-left start. Initialized
+ * off, so a binary or test that never runs bwa3_init_bwtseed_bwd_start walks
+ * forward only. Read (not written) on the seeding path. */
+extern int32_t g_bwtseed_bwd_start;
+
+/* Classify a BWA3_BWTSEED_BWD_START override (env may be NULL/empty) without
+ * touching global state: 1 = pin on, 0 = pin off, -1 = unset/empty (use the
+ * host default), -2 = set but not "0"/"1" (the caller reports it and uses the
+ * host default). Pure, so it is unit-testable. */
+int32_t bwa3_bwtseed_bwd_start_parse_env(const char *env);
+
+/* Classify a BWA3_METH_S1_TEXT override (env may be NULL/empty), the switch
+ * for --meth's unique-match text compare through the original pac
+ * (FMI_search::set_meth_s1_text): 1 = on, 0 = off (step every walk),
+ * -1 = unset/empty (the default, on), -2 = set but not "0"/"1" (the caller
+ * reports it and keeps the default). Pure, so it is unit-testable. */
+int32_t bwa3_meth_s1_text_parse_env(const char *env);
+
+/* The host default (policy above). is_apple: built for macOS; is_intel /
+ * is_amd: the CPUID vendor; tier: bwa3_bwtseed_bwd_start_host_tier() (the active
+ * x86 SIMD tier, after any BWAMEM3_FORCE_TIER downgrade; BWAMEM3_TIER_NEON on
+ * every arm64 build, whatever tier is forced); compact:
+ * the index uses the compact checkpoint layout. Returns 1 (on) or 0 (off). Pure,
+ * so it is unit-testable for every vendor, tier, layout and platform. */
+int32_t bwa3_bwtseed_bwd_start_host_default(int is_apple, int is_intel, int is_amd,
+                                            int tier, int compact);
+
+/* The tier the host default keys on: the active SIMD tier on x86 (so a forced
+ * AVX2 run on Zen 4 / Zen 5 takes the AVX2 rule), BWAMEM3_TIER_NEON on arm64.
+ * Runs bwamem3_simd_init. */
+int32_t bwa3_bwtseed_bwd_start_host_tier(void);
+
+/* Where g_bwtseed_bwd_start came from on the last bwa3_init_bwtseed_bwd_start:
+ * 1 = the BWA3_BWTSEED_BWD_START pin, 0 = the host default. */
+int bwa3_bwtseed_bwd_start_pinned(void);
+
+/* Resolve and install g_bwtseed_bwd_start, re-resolving on every call (as
+ * bwa3_init_bwtseed_lockstep does, so a library caller's later run never keeps
+ * an earlier pin): a 0/1 pin is taken alone; unset and invalid both install the
+ * host default, and an invalid value is reported to stderr. Call on the main
+ * thread before the seeding workers spawn. */
+void bwa3_init_bwtseed_bwd_start(int compact);
+
+/* bwa3_init_bwtseed_bwd_start with the host facts given instead of read
+ * (is_apple, is_intel, is_amd, tier as bwa3_bwtseed_bwd_start_host_default
+ * takes them): the same pin, warning and install, so a test can drive the
+ * layout through to the installed value on a host where it matters. */
+void bwa3_init_bwtseed_bwd_start_for_host(int compact, int is_apple, int is_intel, int is_amd,
+                                          int tier);
 
 #ifdef __cplusplus
 }

@@ -591,6 +591,75 @@ static_assert(GEN_CIGAR_RSEQ_HEADROOM >= 31,
               "cig_blocks' forward remainder load reads up to 31 bytes past an M op ending at rlen");
 #endif
 
+/* bwa_diag_score5 for a stretch inside longer buffers: query has q_before bytes before it and
+ * q_after from its start to its end, rseq r_before and r_after likewise (all bases 0..4). The
+ * last L % W columns (W = 32 on AVX2, 16 on NEON) are one masked block, loaded ending at L when
+ * both buffers have the bytes before it, else from the remainder's start when both have W bytes
+ * from there, else summed by the scalar loop. Every lane read is inside the two buffers, and a
+ * masked lane's byte (0..4 before the stretch, anything past it) changes no kept lane's table
+ * index (see cig_lut_t / cig_neon_lut_make). Same integer sum as the per-column loop. */
+int bwa_diag_score5_in(const int8_t *mat, int L, const uint8_t *query, const uint8_t *rseq,
+                       int q_before, int q_after, int r_before, int r_after)
+{
+    int sc = 0, i = 0;
+#if defined(__AVX2__)
+    if (L >= 8) {
+        const cig_lut_t lut = cig_lut_make(mat);
+        const __m256i iota = _mm256_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+                                              16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31);
+        __m256i acc = _mm256_setzero_si256();
+        for (; i + 32 <= L; i += 32)
+            acc = cig_acc(acc, cig_lut_get(lut, _mm256_loadu_si256((const __m256i *) (rseq + i)),
+                                           _mm256_loadu_si256((const __m256i *) (query + i))));
+        const int rem = L - i;
+        if (rem > 0) {
+            if (q_before + L >= 32 && r_before + L >= 32) { // lanes 32 - rem .. 31 are new
+                const int b = L - 32;
+                const __m256i keep = _mm256_cmpgt_epi8(iota, _mm256_set1_epi8((char) (31 - rem)));
+                acc = cig_acc(acc, _mm256_and_si256(keep, cig_lut_get(lut, _mm256_loadu_si256((const __m256i *) (rseq + b)),
+                                                                      _mm256_loadu_si256((const __m256i *) (query + b)))));
+                i = L;
+            } else if (q_after - i >= 32 && r_after - i >= 32) { // lanes 0 .. rem - 1
+                const __m256i keep = _mm256_cmpgt_epi8(_mm256_set1_epi8((char) rem), iota);
+                acc = cig_acc(acc, _mm256_and_si256(keep, cig_lut_get(lut, _mm256_loadu_si256((const __m256i *) (rseq + i)),
+                                                                      _mm256_loadu_si256((const __m256i *) (query + i)))));
+                i = L;
+            }
+        }
+        sc = cig_hsum(acc);
+    }
+#elif defined(__aarch64__) || defined(__ARM_NEON)
+    if (L >= 8) {
+        static const uint8_t iota_b[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+        const int8x16x2_t lut = cig_neon_lut_make(mat);
+        const uint8x16_t iota = vld1q_u8(iota_b);
+        int32x4_t acc = vdupq_n_s32(0);
+        for (; i + 16 <= L; i += 16)
+            acc = cig_neon_acc(acc, cig_neon_lut_get(lut, vld1q_u8(rseq + i), vld1q_u8(query + i)));
+        const int rem = L - i;
+        if (rem > 0) {
+            if (q_before + L >= 16 && r_before + L >= 16) { // lanes 16 - rem .. 15 are new
+                const int b = L - 16;
+                const uint8x16_t keep = vcgtq_u8(iota, vdupq_n_u8((uint8_t) (15 - rem)));
+                acc = cig_neon_acc(acc, vandq_s8(cig_neon_lut_get(lut, vld1q_u8(rseq + b), vld1q_u8(query + b)),
+                                                 vreinterpretq_s8_u8(keep)));
+                i = L;
+            } else if (q_after - i >= 16 && r_after - i >= 16) { // lanes 0 .. rem - 1
+                const uint8x16_t keep = vcltq_u8(iota, vdupq_n_u8((uint8_t) rem));
+                acc = cig_neon_acc(acc, vandq_s8(cig_neon_lut_get(lut, vld1q_u8(rseq + i), vld1q_u8(query + i)),
+                                                 vreinterpretq_s8_u8(keep)));
+                i = L;
+            }
+        }
+        sc = vaddvq_s32(acc);
+    }
+#else
+    (void) q_before; (void) q_after; (void) r_before; (void) r_after;
+#endif
+    for (; i < L; ++i) sc += mat[rseq[i] * 5 + query[i]];
+    return sc;
+}
+
 /* bwa_gen_cigar4's reference window scratch, one per thread. */
 static inline u8vec_scratch_t &bwa_gen_cigar_rseq_scratch()
 {
@@ -781,9 +850,29 @@ static uint32_t *bwa_gen_cigar4_m(const int8_t *mat, const bntseq_t *bns, int o_
         } else {
             // NW alignment
             if (bwa_verbose >= 4) {
-                fprintf(stderr, "* Global bandwidth: %d\n", w);
-                fprintf(stderr, "* Global ref:   "); for (i = 0; i < rlen; ++i) fputc("ACGTN"[(int)bwa_ref_base<M>(rseq[i])], stderr); fputc('\n', stderr);
-                fprintf(stderr, "* Global query: "); for (i = 0; i < l_query; ++i) fputc("ACGTN"[(int)query[i]], stderr); fputc('\n', stderr);
+                /* Format the three lines, then write them in one call: stdio locks
+                 * stderr per call, so a base-by-base fputc let other threads'
+                 * messages land mid-line. The buffer is sized exactly and its
+                 * allocation checked (bwa's kstring appends do not check theirs);
+                 * if the allocation fails the dump is skipped with a one-line note
+                 * (debug output only). */
+                static const char mid[] = "\n* Global query: ";
+                char head[64];
+                const int hl = snprintf(head, sizeof head, "* Global bandwidth: %d\n* Global ref:   ", w);
+                const size_t need = (size_t)hl + (size_t)rlen + (sizeof mid - 1) + (size_t)l_query + 1;
+                char *dbg = (char *)malloc(need);
+                if (dbg) {
+                    char *o = dbg;
+                    memcpy(o, head, (size_t)hl); o += hl;
+                    for (i = 0; i < rlen; ++i) *o++ = "ACGTN"[(int)bwa_ref_base<M>(rseq[i])];
+                    memcpy(o, mid, sizeof mid - 1); o += sizeof mid - 1;
+                    for (i = 0; i < l_query; ++i) *o++ = "ACGTN"[(int)query[i]];
+                    *o++ = '\n';
+                    fwrite(dbg, 1, (size_t)(o - dbg), stderr);
+                    free(dbg);
+                } else {
+                    fprintf(stderr, "* Global alignment dump skipped: out of memory\n");
+                }
             }
             *score = ksw_global2(l_query, query, rlen, rseq, M, mat, o_del, e_del, o_ins, e_ins, w, n_cigar, &cigar);
         }
@@ -1106,6 +1195,33 @@ static int count_SQ(const char *lines)
 #include "khash.h"
 KHASH_MAP_INIT_STR(sqname, int)
 
+/* The names of the ALT contigs of `bns`, each mapped to its contig index, or
+ * NULL if an allocation fails (a partly built set is destroyed first). Keys are
+ * borrowed from bns->anns, so kh_destroy must not free them -- same ownership
+ * as the .alt parser in bntseq.cpp. Each caller reports a NULL its own way. */
+static khash_t(sqname) *alt_name_set(const bntseq_t *bns)
+{
+    khash_t(sqname) *alt = kh_init(sqname);
+    if (alt == NULL) return NULL;
+    for (int i = 0; i < bns->n_seqs; ++i) {
+        if (!bns->anns[i].is_alt) continue;
+        int absent;
+        khiter_t k = kh_put(sqname, alt, bns->anns[i].name, &absent);
+        if (absent < 0) { kh_destroy(sqname, alt); return NULL; } /* k is not a writable slot */
+        kh_val(alt, k) = i;
+    }
+    return alt;
+}
+
+/* bwa_warn_sidecar_missing_AH ran out of memory and skipped its check. Gated on
+ * bwa_verbose >= 2 like the file's other [W::] warnings. */
+static void warn_sidecar_AH_oom(void)
+{
+    if (bwa_verbose >= 2)
+        fprintf(stderr, "[W::bwa_warn_sidecar_missing_AH] out of memory checking the sidecar "
+                "for ALT/AH; check skipped.\n");
+}
+
 /* Scan one @SQ record for its SN value and whether it carries an AH tag.
  * `line`/`line_len` delimit the record (no trailing newline). On a match sets
  * *sn/*sn_len to the SN value (pointing into `line`) and *has_ah, and returns
@@ -1153,16 +1269,16 @@ void bwa_warn_sidecar_missing_AH(const bntseq_t *bns, const char *idx_hdr_lines,
      * block per contig: on hg38 (~3.4k records, ~800 ALT contigs, most of them
      * at the end of the file) that measured ~500x more work, and it was paid
      * even when every record already carries AH and nothing is reported.
-     * Keys are borrowed from bns->anns, so kh_destroy must not free them --
-     * same ownership as the .alt parser in bntseq.cpp. */
-    khash_t(sqname) *alt = kh_init(sqname);
-    for (int i = 0; i < bns->n_seqs; ++i) {
-        if (!bns->anns[i].is_alt) continue;
-        int absent;
-        khiter_t k = kh_put(sqname, alt, bns->anns[i].name, &absent);
-        if (absent < 0) continue;        /* kh_resize failed: skip, don't write past vals */
-        kh_val(alt, k) = i;              /* recover the stable name below */
-    }
+     * The set maps each name to its contig index, to recover the stable name
+     * below.
+     *
+     * Out of memory, here or in the name buffer below, skips the check and
+     * says so: this function only produces a diagnostic, so failing the run
+     * over it would be worse than losing it. A set missing the one contig
+     * whose insert failed would instead keep checking and could miss the
+     * warning it exists to give, without saying so. */
+    khash_t(sqname) *alt = alt_name_set(bns);
+    if (alt == NULL) { warn_sidecar_AH_oom(); return; }
     if (kh_size(alt) == 0) { kh_destroy(sqname, alt); return; }
 
     /* Counts only ALT contigs that the sidecar actually HAS an @SQ for. An ALT
@@ -1188,12 +1304,7 @@ void bwa_warn_sidecar_missing_AH(const bntseq_t *bns, const char *idx_hdr_lines,
             if (sn_len + 1 > name_cap) {
                 char *tmp = (char *)realloc(name, sn_len + 1);
                 if (tmp == NULL) {
-                    /* Degrade rather than abort: this function only produces a
-                     * diagnostic, so failing the run over it would be worse than
-                     * losing it. Say that it was lost. */
-                    if (bwa_verbose >= 2)
-                        fprintf(stderr, "[W::%s] out of memory checking the "
-                                "sidecar for ALT/AH; check skipped.\n", __func__);
+                    warn_sidecar_AH_oom();
                     free(name);
                     kh_destroy(sqname, alt);
                     return;
@@ -1279,19 +1390,12 @@ static int build_sam_hdr_core(kstring_t *out, const bntseq_t *bns, const char *i
  * (the .alt decides what is ALT); those are added to *n_ah_kept. Returns NULL
  * for NULL `lines`, and on allocation failure sets *failed. The caller frees
  * the result. */
-static char *drop_alt_SQ(const char *lines, const bntseq_t *bns, int *n_dropped, int *n_ah_kept,
+char *bwa_drop_alt_sq(const char *lines, const bntseq_t *bns, int *n_dropped, int *n_ah_kept,
                          int *failed)
 {
     if (lines == NULL) return NULL;
-    khash_t(sqname) *alt = kh_init(sqname);
+    khash_t(sqname) *alt = alt_name_set(bns);
     if (alt == NULL) { *failed = 1; return NULL; }
-    for (int i = 0; i < bns->n_seqs; ++i) {
-        if (!bns->anns[i].is_alt) continue;
-        int absent;
-        khiter_t k = kh_put(sqname, alt, bns->anns[i].name, &absent);
-        if (absent < 0) { kh_destroy(sqname, alt); *failed = 1; return NULL; }
-        kh_val(alt, k) = i;
-    }
     kstring_t out = {0, 0, NULL};
     kstring_t key = {0, 0, NULL};
     const char *p = lines;
@@ -1354,8 +1458,8 @@ int bwa_build_sam_hdr(kstring_t *out, const bntseq_t *bns, const char *idx_hdr_l
     int n_seqs_out = bns->n_seqs;
     if (bwa_hdr_primary_only) {
         int dropped = 0, ah_kept = 0, failed = 0;
-        hdr_line_pri = drop_alt_SQ(hdr_line, bns, &dropped, &ah_kept, &failed);
-        idx_hdr_pri = failed ? NULL : drop_alt_SQ(idx_hdr_lines, bns, &dropped, &ah_kept, &failed);
+        hdr_line_pri = bwa_drop_alt_sq(hdr_line, bns, &dropped, &ah_kept, &failed);
+        idx_hdr_pri = failed ? NULL : bwa_drop_alt_sq(idx_hdr_lines, bns, &dropped, &ah_kept, &failed);
         if (failed) { free(hdr_line_pri); free(idx_hdr_pri); return -1; }
         if (hdr_line) hdr_line = hdr_line_pri;
         if (idx_hdr_lines) idx_hdr_lines = idx_hdr_pri;
@@ -1506,16 +1610,25 @@ char *bwa_load_hdr_from_index(const char *prefix)
 
 void bwa_print_sam_hdr2(const bntseq_t *bns, const char *idx_hdr_lines,
                         const char *hdr_line, FILE *fp,
-                        const compat_target_t *compat)
+                        const compat_target_t *compat, const char *out_name)
 {
     extern char *bwa_pg;
     kstring_t hdr = {0, 0, NULL};
-    /* Fatal, like every other write failure on this path (err_fputs aborts): a
-     * header missing records is not a usable output, and this function has no
-     * way to report a partial one to its caller. */
+    /* Fatal, like every other write failure on this path (a record's write is
+     * too): a header missing records is not a usable output, and this function
+     * has no way to report a partial one to its caller. The message names the
+     * output, as a failed record write's does: with a header larger than the
+     * output buffer, this is the first write to reach it. A stream error set by
+     * a write that still returned its full length (glibc's line-buffered fwrite)
+     * counts as a failure too. */
     if (bwa_build_sam_hdr(&hdr, bns, idx_hdr_lines, hdr_line, bwa_pg, compat) < 0)
         err_fatal(__func__, "failed to allocate the SAM header");
-    if (hdr.l > 0) err_fwrite(hdr.s, 1, hdr.l, fp);
+    if (hdr.l > 0 && (fwrite(hdr.s, 1, hdr.l, fp) != hdr.l || ferror(fp))) {
+        const int e = errno;
+        free(hdr.s);
+        err_fatal(__func__, "failed to write SAM output '%s': %s", out_name ? out_name : "-",
+                  strerror(e));
+    }
     free(hdr.s);
 }
 

@@ -31,6 +31,7 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <zlib.h>
 
 #ifndef BWA_UBYTE
@@ -73,7 +74,13 @@ typedef struct {
 	 * pos2rid_bucket[p >> BNS_POS2RID_SHIFT] holds the largest rid whose
 	 * anns[rid].offset <= (bucket start); that entry and the next one bracket
 	 * the exact rid, which bns_pos2rid resolves with a binary search over the
-	 * bracket.
+	 * bracket. The same allocation (bns_build_pos2rid) then holds, after the
+	 * n_buckets + 1 bucket entries, the n_seqs contig-name lengths
+	 * (bns_name_len_index, bns_name_len) and, 8-byte aligned, a packed copy of
+	 * anns[].offset closed by INT64_MAX (bns_rid_off_index, bns_rid_off). The
+	 * field keeps the bucket table's name and type: it is the one pointer the
+	 * detach and free paths below handle, and the other two regions are only
+	 * ever reached through those helpers, never by indexing it directly.
 	 *
 	 * Derived from anns[].offset and NOT serialized. Both ends uphold that:
 	 * every writer that copies this struct wholesale detaches the pointer
@@ -99,6 +106,27 @@ static inline unsigned char nst_nt4_decode(unsigned char c, unsigned char limit)
     return c < limit ? c : nst_nt4_table[c];
 }
 
+/* nst_nt4_decode(c, 4) from compares instead of a table read: the table maps
+ * only A/C/G/T of either case to 0..3 and every other byte to 4, and clearing
+ * bit 5 folds a lowercase letter onto its uppercase one and moves no other
+ * byte onto A, C, G or T. A byte below 4 passes through, as in
+ * nst_nt4_decode. A loop of these compares and selects is vector code; a loop
+ * of table reads is not. */
+static inline unsigned char nst_nt4_code4(unsigned char c) {
+    const unsigned char u = (unsigned char)(c & 0xDF);
+    unsigned char r = 4;
+    r = u == 'A' ? 0 : r;
+    r = u == 'C' ? 1 : r;
+    r = u == 'G' ? 2 : r;
+    r = u == 'T' ? 3 : r;
+    return c < 4 ? c : r;
+}
+
+/* nst_nt4_decode(c, 4) over the n bytes at s, in place (nst_nt4_code4). */
+static inline void nst_nt4_decode4_inplace(unsigned char *s, size_t n) {
+    for (size_t i = 0; i < n; ++i) s[i] = nst_nt4_code4(s[i]);
+}
+
 /* 2-bit pac primitives — published so callers in other TUs (e.g. the
  * meth XM:Z slice path) can decode bases inline without going through
  * the malloc'ing bns_get_seq path. `pac` is the standard 2-bit packed
@@ -115,19 +143,46 @@ static inline unsigned char nst_nt4_decode(unsigned char c, unsigned char limit)
 #define _set_pac(pac, l, c) ((pac)[(l) >> 2] |= (uint8_t)((c) << ((~(l) & 3) << 1)))
 #endif
 
+/* dst[i] = nst_nt4_decode(src[i], 4) for the n bytes at src (nst_nt4_code4);
+ * dst and src must not overlap. */
+static inline void nst_nt4_decode4_copy(unsigned char *__restrict dst, const unsigned char *__restrict src, size_t n) {
+    for (size_t i = 0; i < n; ++i) dst[i] = nst_nt4_code4(src[i]);
+}
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 	void bns_dump(const bntseq_t *bns, const char *prefix);
 	bntseq_t *bns_restore(const char *prefix);
+    /* Same metadata, ALT handling and open .pac as bns_restore, but no
+     * reference-length-scaled position table. Validate file/header consistency
+     * before calling bns_build_pos2rid if the consumer needs that table. */
+    bntseq_t *bns_restore_metadata(const char *prefix);
 	/* Build the .pac path bns_restore opens for `prefix` ("<prefix>.pac") into
 	 * `out` (sized `outsz`, e.g. PATH_MAX); aborts if it would not fit. */
 	void bns_pac_path(char *out, size_t outsz, const char *prefix);
 	/* The same for the .alt sidecar bns_restore reads the ALT contig names from
 	 * ("<prefix>.alt"); `mem --alt-project` reads the alignments from it too. */
 	void bns_alt_path(char *out, size_t outsz, const char *prefix);
+	/* The longest contig name an index carries, in characters: .ann keeps at
+	 * most this many, and bns_restore matches .alt names of up to this length,
+	 * so any contig of the index can be flagged ALT. A longer .alt name names
+	 * no contig and flags nothing. */
+#define BNS_MAX_NAME 8192
 	bntseq_t *bns_restore_core(const char *ann_filename, const char* amb_filename, const char* pac_filename);
+    /* Read only the .ann header, without allocating contig records or opening
+     * .pac. Returns 1 on success, 0 with a diagnostic for malformed/unreadable headers. */
+    int bns_read_ann_header(const char *path, int64_t *l_pac, int32_t *n_seqs, uint32_t *seed);
+    /* Check the open .pac's exact size and trailing l_pac%4 byte against .ann.
+     * Does not move its file offset. Returns 1, or 0 with a repair diagnostic. */
+    int bns_pac_fp_size_ok(const char *func, const char *pac_path, FILE *fp_pac, int64_t l_pac);
+	/* --meth: NULL when `seed` metadata is compatible with the layout `index --meth`
+	 * writes for `orig` (the <prefix> index): contigs r<name>, f<name> for each original contig, in
+	 * order, each the original's length, which is the layout meth_seed_to_orig maps seeds through.
+	 * Otherwise a short static description of the first difference. Names and lengths are metadata checks, not content provenance: a same-length
+	 * sequence substitution may pass. */
+	const char *bns_meth_seed_mismatch(const bntseq_t *seed, const bntseq_t *orig);
 	void bns_destroy(bntseq_t *bns);
 	int64_t bns_fasta2bntseq(gzFile fp_fa, const char *prefix, int for_only);
 	int bns_pos2rid(const bntseq_t *bns, int64_t pos_f);
@@ -137,6 +192,35 @@ extern "C" {
 	 * transparently falls back to the exact binary search). */
 	void bns_build_pos2rid(bntseq_t *bns);
 	int bns_cnt_ambi(const bntseq_t *bns, int64_t pos_f, int len, int *ref_id);
+	/* Where bns_build_pos2rid's allocation keeps the contig-name lengths, in
+	 * int32 units from pos2rid_bucket: after the n_buckets + 1 bucket entries. */
+	static inline size_t bns_name_len_index(int64_t l_pac)
+	{
+		return (size_t)(l_pac >> BNS_POS2RID_SHIFT) + 2;
+	}
+	/* strlen(bns->anns[rid].name), read from the copy bns_build_pos2rid keeps
+	 * after its bucket table; measured here when that table was not built. */
+	static inline size_t bns_name_len(const bntseq_t *bns, int rid)
+	{
+		if (bns->pos2rid_bucket != NULL) {
+			const int32_t l = bns->pos2rid_bucket[bns_name_len_index(bns->l_pac) + (size_t)rid];
+			if (l >= 0) return (size_t)l;
+		}
+		return strlen(bns->anns[rid].name);
+	}
+	/* Where bns_build_pos2rid's allocation keeps its copy of anns[].offset, in
+	 * int32 units from pos2rid_bucket: after the n_buckets + 1 bucket entries and
+	 * the n_seqs name lengths, rounded up to 8 bytes. */
+	static inline size_t bns_rid_off_index(int64_t l_pac, int32_t n_seqs)
+	{
+		return (bns_name_len_index(l_pac) + (size_t)n_seqs + 1) & ~(size_t)1;
+	}
+	/* anns[rid].offset for rid in [0, n_seqs), packed into one array, and
+	 * INT64_MAX at n_seqs. Requires a built table. */
+	static inline const int64_t *bns_rid_off(const bntseq_t *bns)
+	{
+		return (const int64_t *)(bns->pos2rid_bucket + bns_rid_off_index(bns->l_pac, bns->n_seqs));
+	}
 	/* Iterate over the bns->ambs intervals overlapping [pos_f, pos_f + len),
 	 * in sorted (offset) order. `fn` receives the half-open interval
 	 * [amb_st, amb_en) clipped to [pos_f, pos_f + len) plus the caller
@@ -220,7 +304,8 @@ static inline int64_t bns_depos(const bntseq_t *bns, int64_t pos, int *is_rev)
  * pos_f, and rid is the last contig or the next one starts after pos_f. Uses
  * anns[rid + 1].offset rather than offset + len so it stays exact whatever the
  * gap between contigs. Requires 0 <= rid < n_seqs and 0 <= pos_f (bns_depos
- * of any position in [0, 2 * l_pac) is). */
+ * of any position in [0, 2 * l_pac) is). bns_intv2rid repeats this test on the
+ * packed offsets (bns_rid_off) inline: a change here must be made there too. */
 static inline int bns_pos_in_rid(const bntseq_t *bns, int64_t pos_f, int rid)
 {
 	return pos_f < bns->l_pac && (rid == 0 || bns->anns[rid].offset <= pos_f) &&

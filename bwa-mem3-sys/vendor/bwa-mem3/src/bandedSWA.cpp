@@ -30,6 +30,9 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "kernel_dispatch.h"
 #include "bandedSWA.h"
 #include "utils.h"   /* xassert */
+#include "bwa_sparse_buf.h"   /* bwa_sparse_alloc: the DP slab and 16-bit SoA buffers */
+#include <algorithm>   /* bsw16_exact_stop */
+#include "bsw_compact.h"   /* bsw_exact_stop_enabled: bsw16_xstop_params */
 
 /* Lane independence of the banded-extension kernels (8/16-bit, every tier).
  *
@@ -60,7 +63,9 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
  * lane never reads those cells as part of its band again (they can still widen
  * the group's range, which no lane's result depends on). With these two rules
  * every lane's result equals its result when scored alone, and the scalar
- * reference, whatever pairs share its group. */
+ * reference, whatever pairs share its group. (With the exact lane stop on, an
+ * 8-bit compaction driver may leave gscore / gtle at their value at the stop on a
+ * lane every caller clips, whatever its group: see bsw_compact.h.) */
 /* The h0-prefix insertion seed at query column c >= 1 (H(-1, c-1)): what the wrappers
  * write to H_h[c] and scalar's eh[c].h holds until first computed. */
 static inline int bsw_seed_row(int h0, int oe_ins, int e_ins, int c)
@@ -68,6 +73,127 @@ static inline int bsw_seed_row(int h0, int oe_ins, int e_ins, int c)
     long v = (long) h0 - oe_ins - (long) (c - 1) * e_ins;
     return v > 0 ? (int) v : 0;
 }
+/* Exact lane stop, the bound of bsw8_exact_stop_neon (bandedSWA_compact.inc) in absolute int16
+ * columns. At the end of row i every cell of a later row descends, through steps worth at most
+ * maxsc each and gap steps that only cost, from one of:
+ *   - a nonzero stored cell of row i (H or F), at most the row max rm, from column c0 on: c0 is the
+ *     lane's first column in [beg, end] whose stored H or F is nonzero (every readable column left
+ *     of it is zero), so at most min(tlen - 1 - i, qlen - c0) diagonal steps are left;
+ *   - the column -1 seed, the int16 value the row would load, h0 - o_del - (i + 1) e_del floored
+ *     at 0, from row i on (nonincreasing only while o_del + (r + 1) e_del, and h0 minus it, fit
+ *     int16 on the rows r the lane's band lets see it, so a lane where they do not never stops),
+ *     with at most
+ *     min(tlen - 1 - i, qlen) diagonal steps;
+ *   - the never-computed seed row (bsw_seed_row), right of the lane's furthest tail, so at column
+ *     c_lo = maxend - 1 or beyond (two columns of slack, as the 8-bit bound), with at most
+ *     min(tlen - 1 - i, qlen - c_lo + 1) diagonal steps.
+ * So every later cell scores at most B, the largest of those. maxScore, x, y and max_off move only
+ * on a strict increase and the query-end capture (gscore, gtle) on >=, so once B <= maxScore and
+ * B < gscore none of the six result fields can change again: the lane can stop. (No input found so
+ * far needs the two seed terms to keep a stop exact, the row max covering them wherever probed, but
+ * the bound is only sound with them, so they stay.) All in int. Called
+ * for the candidate lanes only (live, gscore above the row max); returns the lanes that stop. Shared
+ * by the 16-bit compaction drivers (bandedSWA_compact16.inc, _256.inc, _512.inc); lanes l < 32. */
+struct Bsw16XStop { int on, maxsc, o_del, e_del, oe_ins, e_ins; };
+
+/* The settings one 16-bit driver call runs the stop with: on unless BWA3_BSW_EXACT_STOP=0
+ * (bsw_exact_stop_enabled), a gap cost does not fit int16 or a gap open can wrap (below), the gap
+ * costs, and maxsc, the largest cell score any of the row's score tables can add (the match,
+ * mismatch and N scores, both 16-entry tables, and cpg_val for the CpG arm; pass 0 without it), at
+ * least 0. The bound is sound only if maxsc covers every table a row can score from, so the three
+ * drivers take it from here. (The 8-bit drivers' maxsc leaves out the mismatch score; taking it
+ * here only ever loosens the bound.) */
+static inline Bsw16XStop bsw16_xstop_params(int w_match, int w_mismatch, int w_ambig, const int8_t *pmat16,
+                                            const int8_t *amat16, int cpg_val, int o_del, int e_del,
+                                            int o_ins, int e_ins)
+{
+    int mx = std::max({w_match, w_mismatch, w_ambig, cpg_val});
+    int mn = std::min({w_match, w_mismatch, w_ambig, cpg_val});
+    for (int q = 0; q < 16; q++) {
+        mx = std::max(mx, std::max((int) pmat16[q], (int) amat16[q]));
+        mn = std::min(mn, std::min((int) pmat16[q], (int) amat16[q]));
+    }
+    /* The kernels load the gap costs as int16, so a cost past INT16_MAX (-O and -E take up to 2^29)
+     * narrows, possibly to a negative one that raises the score with each gap step, which the
+     * bound (gap steps only cost) does not cover: no stop then. A cost that fits can still raise
+     * the score on the 128-bit tier, which opens a gap from m = h + the cell score without flooring
+     * m at 0 and subtracts without saturating: with h >= 1 (a cell from h = 0 is zeroed) and a cell
+     * score as low as mn, m - (o + e) stays above INT16_MIN only while o + e <= INT16_MAX + 2 + mn,
+     * so no stop past that either (the 256- and 512-bit tiers floor m and saturate, but take the
+     * same settings). */
+    auto fits = [](long v) { return v >= 0 && v <= INT16_MAX; };
+    const long oe_max = (long) INT16_MAX + 2 + std::min(mn, 0);
+    const bool gaps_fit = fits(o_del) && fits(e_del) && fits(o_ins) && fits(e_ins)
+                       && fits((long) o_del + e_del) && fits((long) o_ins + e_ins)
+                       && (long) o_del + e_del <= oe_max && (long) o_ins + e_ins <= oe_max;
+    return Bsw16XStop{bsw_exact_stop_enabled() && gaps_fit ? 1 : 0, mx < 0 ? 0 : mx, o_del, e_del, o_ins + e_ins, e_ins};
+}
+__attribute__((noinline, unused))   /* the SSE4.1 tier has no 16-bit compaction driver */
+static uint32_t bsw16_exact_stop(uint32_t cand, const int16_t *rm, const int16_t *ms, const int16_t *gs,
+                                 const int16_t *c0, const int16_t *maxend, const int16_t *h0,
+                                 const int16_t *qlen, const int *tlen, const int16_t *band, int i,
+                                 const Bsw16XStop &k)
+{
+    const int16_t sub = (int16_t) ((long) k.o_del + (long) (i + 1) * k.e_del);   /* as the row's deletion seed */
+    uint32_t stop = 0;
+    for (uint32_t c = cand; c; c &= c - 1) {
+        const int l = __builtin_ctz(c);
+        /* The rows compute their deletion seed h0 - (o_del + (r + 1) e_del) in int16: the
+         * subtrahend wraps past INT16_MAX, and with a negative h0 the difference can wrap past
+         * INT16_MIN, so a later row could load a larger seed than this one. A lane sees the seed
+         * column only on rows r <= its band (head >= r - band masks column 0 after), and both only
+         * grow with r, so: no stop where the last of those rows would wrap either. */
+        const long sub_max = (long) k.o_del + ((long) std::min(tlen[l] - 1, (int) band[l]) + 1) * k.e_del;
+        if (sub_max > INT16_MAX || (long) h0[l] - sub_max < INT16_MIN) continue;
+        const int rows = tlen[l] - 1 - i, ql = qlen[l];
+        int st = std::max(std::min(rows, ql - c0[l]), 0);
+        long B = (long) rm[l] + (long) st * k.maxsc;
+        const int16_t s1 = std::max((int16_t) (h0[l] - sub), (int16_t) 0);
+        if (s1 > 0) {
+            st = std::max(std::min(rows, ql), 0);
+            B = std::max(B, (long) s1 + (long) st * k.maxsc);
+        }
+        const int clo = std::max(maxend[l] - 1, 1);
+        const int s2 = bsw_seed_row(h0[l], k.oe_ins, k.e_ins, clo);
+        if (s2 > 0) {
+            st = std::max(std::min(rows, ql - clo + 1), 0);
+            B = std::max(B, (long) s2 + (long) st * k.maxsc);
+        }
+        if (B <= ms[l] && B < gs[l]) stop |= 1u << l;
+    }
+    return stop;
+}
+#if defined(__AVX2__)
+/* Signed 16-bit horizontal max / min for the x86 16-bit compaction drivers, through the unsigned
+ * _mm_minpos_epu16 (SSE4.1): x ^ 0x7FFF reverses the signed order, x ^ 0x8000 keeps it. The wider
+ * forms fold to 128 bits first. */
+static inline int bsw16_hmax_epi16(__m128i v)
+{
+    return (int16_t) (_mm_cvtsi128_si32(_mm_minpos_epu16(_mm_xor_si128(v, _mm_set1_epi16(0x7FFF)))) ^ 0x7FFF);
+}
+static inline int bsw16_hmin_epi16(__m128i v)
+{
+    return (int16_t) (_mm_cvtsi128_si32(_mm_minpos_epu16(_mm_xor_si128(v, _mm_set1_epi16((int16_t) 0x8000)))) ^ 0x8000);
+}
+static inline int bsw16_hmax_epi16(__m256i v)
+{
+    return bsw16_hmax_epi16(_mm_max_epi16(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1)));
+}
+static inline int bsw16_hmin_epi16(__m256i v)
+{
+    return bsw16_hmin_epi16(_mm_min_epi16(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1)));
+}
+#endif
+#if defined(__AVX512BW__)
+static inline int bsw16_hmax_epi16(__m512i v)
+{
+    return bsw16_hmax_epi16(_mm256_max_epi16(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64(v, 1)));
+}
+static inline int bsw16_hmin_epi16(__m512i v)
+{
+    return bsw16_hmin_epi16(_mm256_min_epi16(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64(v, 1)));
+}
+#endif
 #if defined(__ARM_NEON) || defined(__aarch64__)
 /* neon_soa_pack.h remaps the nt4 ambiguity code to the kernels' query-N code.
  * These names live in kswv.cpp; this translation unit needs them too, so define
@@ -103,9 +229,10 @@ static inline int bsw_seed_row(int h0, int oe_ins, int e_ins, int c)
 //   - the four band-narrowing scans become each lane's first and last nonzero column, recorded by
 //     the cell loops as they store the row (BSW8_NF_TRACK); all four scan results are functions
 //     of those two offsets.
-// On by default on aarch64 except Apple silicon, which keeps its own epilogue gate (a measured
-// win there; on Neoverse that gate is open on most rows) and the original scans. Settable
-// either way on aarch64 (-DBSW8_ROW_LEAN=0 / =1). On aarch64 the unit binary links a second
+// On by default on aarch64, Apple silicon included: there the lean row, with the lane-compaction
+// driver it enables, replaces the Apple-only epilogue gate below (M3 Ultra, 1M WGS pairs, -t 8:
+// -12% user CPU paired-end, -11% single-end, identical output). Settable either way on aarch64
+// (-DBSW8_ROW_LEAN=0 / =1); =0 keeps the Apple epilogue gate on Apple silicon. On aarch64 the unit binary links a second
 // copy of this file built with the opposite setting (src/bandedSWA.rowalt.o: KERNEL_VARIANT
 // _rowalt, BSW8_ROW_LEAN_INVERT, which flips BSW8_SKEW below too), and
 // test/unit/test_bandedswa_row_lean.cpp compares the two on every result field, so both
@@ -117,11 +244,7 @@ static inline int bsw_seed_row(int h0, int oe_ins, int e_ins, int c)
 // BSW8_COMPACT_GROUPS_TIER below).
 #if defined(__aarch64__)
 #ifndef BSW8_ROW_LEAN
-#if defined(__APPLE__)
-#define BSW8_ROW_LEAN 0
-#else
 #define BSW8_ROW_LEAN 1
-#endif
 #endif
 // Test-only: BSW8_ROW_LEAN_INVERT=1 builds the opposite of the setting above
 // (the Makefile's src/bandedSWA.rowalt.o), whether that setting is the default
@@ -145,16 +268,12 @@ static inline int bsw_seed_row(int h0, int oe_ins, int e_ins, int c)
 #endif
 
 // BSW8_SKEW: software-pipelined 8-bit DP column loops (see BSW8_SK_RANGE, next to
-// DP_CELL_BODY8_128_FAST). On by default on aarch64 except Apple silicon (not measured there);
-// always 0 elsewhere. BSW8_ROW_LEAN_INVERT flips it too, so the unit binary's rowalt copy runs
+// DP_CELL_BODY8_128_FAST). On by default on aarch64, Apple silicon included (M3 Ultra, with the
+// lean row: a further -1.7% user CPU paired-end, -1.9% single-end); always 0 elsewhere. BSW8_ROW_LEAN_INVERT flips it too, so the unit binary's rowalt copy runs
 // the plain loops wherever libbwa.a runs the pipelined ones, and vice versa.
 #if defined(__aarch64__)
 #ifndef BSW8_SKEW
-#if defined(__APPLE__)
-#define BSW8_SKEW 0
-#else
 #define BSW8_SKEW 1
-#endif
 #endif
 #if defined(BSW8_ROW_LEAN_INVERT) && BSW8_ROW_LEAN_INVERT
 #if BSW8_SKEW
@@ -176,8 +295,8 @@ static inline int bsw_seed_row(int h0, int oe_ins, int e_ins, int c)
 // Same-row lane compaction (getScores8; bandedSWA_compact.inc / bandedSWA_compact256.inc /
 // bandedSWA_compact512.inc, set_lane_compaction): the tier's default group count. The NEON
 // driver always runs the lean row, so it is on by default only where that is the plain kernel's
-// own row (BSW8_ROW_LEAN): Apple silicon, which keeps its own measured epilogue, and
-// -DBSW8_ROW_LEAN=0 builds run the plain wrapper unless a caller turns compaction on. The
+// own row (BSW8_ROW_LEAN): -DBSW8_ROW_LEAN=0 builds run the plain wrapper unless a caller
+// turns compaction on. The
 // x86 128-bit tiers (SSE4.1 to AVX) have no driver.
 #if defined(__aarch64__) && BSW8_ROW_LEAN
 #define BSW8_COMPACT_GROUPS_TIER BSW_COMPACT_GROUPS_NEON
@@ -381,7 +500,7 @@ BandedPairWiseSW::BandedPairWiseSW(const int o_del, const int e_del, const int o
                                    const int e_ins, const int zdrop,
                                    const int end_bonus, const int8_t *mat_,
                                    const int8_t w_match, const int8_t w_mismatch, int numThreads,
-                                   int m_)
+                                   int m_, BswScratch borrowed)
 {
     compact_groups_ = BSW8_COMPACT_GROUPS_TIER;
     mat = mat_;
@@ -413,6 +532,8 @@ BandedPairWiseSW::BandedPairWiseSW(const int o_del, const int e_del, const int o
     this->sbt8_ = NULL;
     this->sbt16_ = NULL;
     this->dp_slab_ = NULL;
+    this->dp_slab_bytes_ = 0;
+    this->dp_slab_owned_ = false;
 
     // Fold all per-thread scratch into one 64B-aligned slab:
     //   3 × sz8  : F8_, H8_, H8__       (8-bit DP rails)
@@ -433,11 +554,19 @@ BandedPairWiseSW::BandedPairWiseSW(const int o_del, const int e_del, const int o
     size_t sz8  = (size_t)MAX_SEQ_LEN8  * SIMD_WIDTH8  * numThreads * sizeof(int8_t);
     size_t sz16 = (size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(int16_t);
     size_t total = 4 * sz8 + 4 * sz16;
-    dp_slab_ = _mm_malloc(total, 64);
-    if (UNLIKELY(dp_slab_ == NULL)) {
-        fprintf(stderr, "BSW DP-scratch slab allocation failed (%zu bytes)\n", total);
-        exit(EXIT_FAILURE);
+    // Run in the lender's slab when it holds this object's whole layout; every view below then
+    // lies inside it. A slab that is too small or misaligned is not used at all.
+    if (borrowed.base != NULL && borrowed.bytes >= total && ((uintptr_t)borrowed.base & 63) == 0) {
+        dp_slab_ = borrowed.base;
+    } else {
+        dp_slab_ = bwa_sparse_alloc(total);   // at least 128-byte aligned (page aligned when mapped); see bwa_sparse_buf.h
+        if (UNLIKELY(dp_slab_ == NULL)) {
+            fprintf(stderr, "BSW DP-scratch slab allocation failed (%zu bytes)\n", total);
+            exit(EXIT_FAILURE);
+        }
+        dp_slab_owned_ = true;
     }
+    dp_slab_bytes_ = total;
 
     char *base = (char *)dp_slab_;
     F8_   = (int8_t  *)(base + 0       );
@@ -465,6 +594,8 @@ void BandedPairWiseSW::bsw_build_mat_cache() {
     bsw_gen_mat_ = bsw_generic_matrix(this->mat, this->w_match, this->w_mismatch, this->m)
                    || forced;
     bsw_fc_      = bsw_freed_cell(this->mat, this->w_match, this->w_mismatch, forced, this->m);
+    bsw_rf_      = bsw_row_free(this->mat, this->w_match, this->w_mismatch, this->m);
+    if (!bsw_generic_matrix(this->mat, this->w_match, this->w_mismatch, this->m)) bsw_rf_.ok = false;
     build_pmat16(bsw_pmat_bytes_, this->w_match, this->w_mismatch, this->w_ambig);
     build_amat16(bsw_amat_bytes_, this->mat, this->m);
     build_pmat16_lut(bsw_pmat16_lut_, this->w_match, this->w_mismatch, this->w_ambig);
@@ -508,7 +639,7 @@ void BandedPairWiseSW::set_meth_cpg(int fr_ref_base, int fr_read, int fr_val)
 
 // destructor
 BandedPairWiseSW::~BandedPairWiseSW() {
-    _mm_free(dp_slab_);
+    if (dp_slab_owned_) bwa_sparse_free(dp_slab_);
     F8_ = H8_ = H8__ = NULL;
     F16_ = H16_ = H16__ = NULL;
     sbt8_ = NULL;
@@ -678,8 +809,10 @@ void BandedPairWiseSW::scalarBandedSWAWrapper(SeqPair *seqPairArray,
         uint8_t *seq1 = seqBufRef + p->idr;
         uint8_t *seq2 = seqBufQer + p->idq;
         
+        /* The certified probe rung's per-lane band (set_lane_band_slack); w when off. */
+        const int32_t wl = bsw_lane_band_counted(w, *p, lane_band_slack_);
         p->score = scalarBandedSWA(p->len2, seq2, p->len1,
-                                   seq1, w, p->h0, &p->qle, &p->tle,
+                                   seq1, wl, p->h0, &p->qle, &p->tle,
                                    &p->gtle, &p->gscore, &p->max_off);      
     }
 
@@ -701,6 +834,37 @@ static inline __m256i bsw8_qsent256(__m256i qlen_off, __m256i qlen_valid, __m256
     const __m256i gate = _mm256_and_si256(_mm256_and_si256(_mm256_cmpeq_epi8(tail, qlen_off),
                                                            qlen_valid), exit0);
     return _mm256_blendv_epi8(_mm256_set1_epi8(-128), qlen_off, gate);
+}
+
+// A row's per-lane query-end offset, its validity and the length-bound exit, from the wide
+// side channels: qoff = qlen - i saturated to a byte, qvalid = (qlen - i in [-w, w + 1]) and
+// cmpim = (i + 1 > mlen), the two predicates as byte masks (0xFF / 0). The scalar form wrote
+// three byte arrays lane by lane and reloaded them as vectors, which stalls the row on failed
+// store forwarding. Here each group of 8 int32 lanes is formed in a vector and narrowed by two
+// signed-saturating packs (the [-128, 127] clamp; a 0 / -1 mask stays 0 / -1) and one dword
+// permute, which undoes the packs' per-128-bit-lane interleave. Same bytes in every lane.
+static inline void bsw8_row_lanes256(const int32_t *qlenw, const int32_t *mlenw, int i, int w,
+                                     __m256i &qoff, __m256i &qvalid, __m256i &cmpim)
+{
+    static_assert(SIMD_WIDTH8 == 32, "bsw8_row_lanes256: four groups of 8 int32 lanes");
+    const __m256i vi = _mm256_set1_epi32(i), vip1 = _mm256_set1_epi32(i + 1);
+    const __m256i lo = _mm256_set1_epi32(-w), hi = _mm256_set1_epi32(w + 1);
+    __m256i off[4], inv[4], cim[4];
+    for (int g = 0; g < 4; g++) {
+        const __m256i q = _mm256_loadu_si256((const __m256i *) (qlenw + 8 * g));
+        const __m256i m = _mm256_loadu_si256((const __m256i *) (mlenw + 8 * g));
+        off[g] = _mm256_sub_epi32(q, vi);
+        inv[g] = _mm256_or_si256(_mm256_cmpgt_epi32(lo, off[g]), _mm256_cmpgt_epi32(off[g], hi));
+        cim[g] = _mm256_cmpgt_epi32(vip1, m);
+    }
+    const __m256i order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    auto narrow = [&](const __m256i *v) {
+        return _mm256_permutevar8x32_epi32(
+            _mm256_packs_epi16(_mm256_packs_epi32(v[0], v[1]), _mm256_packs_epi32(v[2], v[3])), order);
+    };
+    qoff   = narrow(off);
+    qvalid = _mm256_xor_si256(narrow(inv), _mm256_set1_epi8(-1));
+    cmpim  = narrow(cim);
 }
 
 
@@ -811,7 +975,8 @@ static inline __m256i bsw8_qsent256(__m256i qlen_off, __m256i qlen_valid, __m256
         __m256i temp256 = _mm256_subs_epu8(m11, oe_ins256);            \
         e11 = _mm256_subs_epu8(e11, e_ins256);                          \
         e11 = _mm256_max_epu8(temp256, e11);                            \
-        temp256 = _mm256_subs_epu8(m11, oe_del256);                    \
+        /* oe_del == oe_ins under SHARE_OE (bsw_share_oe): M - oe_del is the value above */ \
+        if (!SHARE_OE) temp256 = _mm256_subs_epu8(m11, oe_del256);     \
         f21 = _mm256_subs_epu8(f11, e_del256);                          \
         f21 = _mm256_max_epu8(temp256, f21);                            \
     }
@@ -888,7 +1053,8 @@ static inline __m256i bsw8_qsent256(__m256i qlen_off, __m256i qlen_valid, __m256
         __m256i val256 = _mm256_subs_epu16(m11, oe_ins256);            \
         e11 = _mm256_sub_epi16(e11, e_ins256);                          \
         e11 = _mm256_max_epi16(val256, e11);                            \
-        val256 = _mm256_subs_epu16(m11, oe_del256);                    \
+        /* oe_del == oe_ins under SHARE_OE (bsw_share_oe): M - oe_del is the value above */ \
+        if (!SHARE_OE) val256 = _mm256_subs_epu16(m11, oe_del256);     \
         f21 = _mm256_sub_epi16(f11, e_del256);                          \
         f21 = _mm256_max_epi16(val256, f21);                            \
     }
@@ -935,10 +1101,21 @@ void BandedPairWiseSW::getScores8(SeqPair *pairArray,
     {
         BswOvershootGuard _g(pairArray, numPairs, SIMD_WIDTH8, guard_overshoot_);
         /* same-row lane compaction (bandedSWA_compact256.inc; see set_lane_compaction) */
+        compact8_ran_ = compact_groups_ > 0;   // the driver runs every call below, one group or more
         if (compact_groups_ > 0 && w >= compact_min_w_ && numPairs > SIMD_WIDTH8)
         {
-            if (cpg_) smithWatermanBatchWrapper8Compact<true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);
-            else      smithWatermanBatchWrapper8Compact<false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);
+            if (cpg_)                smithWatermanBatchWrapper8Compact<true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);
+            else if (bsw_share_oe()) smithWatermanBatchWrapper8Compact<false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);
+            else                     smithWatermanBatchWrapper8Compact<false, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);
+        } else if (compact_groups_ > 0) {
+            /* A call that does not compact (one group, or a band below the floor) runs the
+             * driver's lean row at one group per superblock: the same fields as the plain
+             * kernel below (test_bandedswa_compact.cpp compares them), with its narrow row
+             * trackers, counted trim and first / last column tracking. Compaction off keeps
+             * the plain kernel, the reference the tests compare against. */
+            if (cpg_)                smithWatermanBatchWrapper8Compact<true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, 1, false);
+            else if (bsw_share_oe()) smithWatermanBatchWrapper8Compact<false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, 1, false);
+            else                     smithWatermanBatchWrapper8Compact<false, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, 1, false);
         } else {
             if (cpg_) smithWatermanBatchWrapper8<true>(pairArray, seqBufRef, seqBufQer, numPairs, numThreads, w);
             else      smithWatermanBatchWrapper8<false>(pairArray, seqBufRef, seqBufQer, numPairs, numThreads, w);
@@ -1171,6 +1348,10 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
             }
 //------------------------
             /* Banding calculation in pre-processing */
+            /* The certified probe rung's band needs (set_lane_band_slack): this group runs at
+             * its widest pair's need, as a call at that width would (bsw_group_band). */
+            if (lane_band_slack_ >= 0)
+                bsize = bsw_group_band(w, pairArray + i, min_(SIMD_WIDTH8, numPairs - i), lane_band_slack_);
             uint8_t myband[SIMD_WIDTH8] __attribute__((aligned(64)));
             {
                 /* Per-lane band clamp in WIDE arithmetic, mirroring scalarBandedSWA's
@@ -1193,17 +1374,11 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
                 }
             }
             
-            smithWaterman256_8<CPG>(mySeq1SoA,
-                                    mySeq2SoA,
-                                    maxLen1,
-                                    maxLen2,
-                                    pairArray + i,
-                                    h0,
-                                    tid,
-                                    numPairs,
-                                    zdrop,
-                                    bsize,
-                                    myband);
+            /* SHARE_OE only for the non-CpG arm (see bsw_share_oe): <CPG, !CPG> is <false, true>. */
+            if (!CPG && bsw_share_oe())
+                smithWaterman256_8<CPG, !CPG>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2, pairArray + i, h0, tid, numPairs, zdrop, bsize, myband);
+            else
+                smithWaterman256_8<CPG, false>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2, pairArray + i, h0, tid, numPairs, zdrop, bsize, myband);
         }
     }
 
@@ -1228,7 +1403,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
 }
 
 
-template <bool CPG>
+template <bool CPG, bool SHARE_OE>
 void BandedPairWiseSW::smithWaterman256_8(uint8_t seq1SoA[],
                                           uint8_t seq2SoA[],
                                           int nrow,
@@ -1438,22 +1613,10 @@ void BandedPairWiseSW::smithWaterman256_8(uint8_t seq1SoA[],
         // wide then saturated to int8, with a validity mask so an out-of-band
         // qlen-i (which would wrap and spuriously alias an in-band col offset)
         // never triggers a false gscore/clamp. qlen_off_valid is true only when
-        // qlen-i lies within the representable band window [-w, w+1].
-        int8_t qlen_off_a[SIMD_WIDTH8]   __attribute((aligned(32)));
-        int8_t qlen_valid_a[SIMD_WIDTH8] __attribute((aligned(32)));
-        int8_t cmpim_a[SIMD_WIDTH8]      __attribute((aligned(32)));
-        for (int l=0; l<SIMD_WIDTH8; l++) {
-            int qoff = qlenw[l] - i;                 // wide
-            int qoff_sat = qoff;                     // saturate to int8 range
-            if (qoff_sat >  127) qoff_sat =  127;
-            if (qoff_sat < -128) qoff_sat = -128;
-            qlen_off_a[l]   = (int8_t) qoff_sat;
-            qlen_valid_a[l] = (qoff >= -w && qoff <= w + 1) ? (int8_t)0xFF : 0;
-            // exit when row i+1 has passed the per-lane effective length bound.
-            cmpim_a[l]      = ((i + 1) > mlenw[l]) ? (int8_t)0xFF : 0;
-        }
-        __m256i qlen_off256   = _mm256_load_si256((__m256i *) qlen_off_a);
-        __m256i qlen_valid256 = _mm256_load_si256((__m256i *) qlen_valid_a);
+        // qlen-i lies within the representable band window [-w, w+1]. cmpim_len: row i+1 has
+        // passed the per-lane effective length bound.
+        __m256i qlen_off256, qlen_valid256, cmpim_len256;
+        bsw8_row_lanes256(qlenw, mlenw, i, w, qlen_off256, qlen_valid256, cmpim_len256);
 
 #if RDT
         uint64_t tim1 = __rdtsc();
@@ -1517,8 +1680,8 @@ void BandedPairWiseSW::smithWaterman256_8(uint8_t seq1SoA[],
 #endif
 
         // cmpim: lane exits if row i+1 passed its effective length (precomputed
-        // wide into cmpim_a) OR the band collapsed (tail<=head, offset frame).
-        __m256i cmpim = _mm256_load_si256((__m256i *) cmpim_a);
+        // wide into cmpim_len256) OR the band collapsed (tail<=head, offset frame).
+        __m256i cmpim = cmpim_len256;
         __m256i cmpht = _mm256_cmpeq_epi8(tail256, head256);
         cmpim = _mm256_or_si256(cmpim, cmpht);
         // NEW
@@ -1612,6 +1775,12 @@ void BandedPairWiseSW::smithWaterman256_8(uint8_t seq1SoA[],
                 hqe256   = _mm256_blendv_epi8(hqe256, h11, cmp); \
                 qfire256 = _mm256_or_si256(qfire256, cmp); \
             }
+        // First / last nonzero column tracking hook (the lean row's narrowing fold; see the note in
+        // bandedSWA_compact256.inc). Off here: the AVX2 lane-compaction driver turns it on around
+        // its own cell loops, so this kernel's code is unchanged.
+#ifndef BSW8_NF_TRACK256
+#define BSW8_NF_TRACK256(hs_, fs_, pj_)
+#endif
         // Masked body: the pre-EXT-13 inline loop, with the F store zeroing from column
         // tail on (see the lane-independence note at the top of the file).
 #define EXT13_CELL8_256_MASKED(QE) { \
@@ -1630,6 +1799,7 @@ void BandedPairWiseSW::smithWaterman256_8(uint8_t seq1SoA[],
             maxRS1 = _mm256_blendv_epi8(maxRS1, bmaxRS, cmp1); \
             _mm256_store_si256((__m256i *)(F + j * SIMD_WIDTH8), f21); \
             _mm256_store_si256((__m256i *)(H_h + j * SIMD_WIDTH8), h10); \
+            BSW8_NF_TRACK256(h10, f21, pj256) \
             h10 = h11; \
             EXT13_CELL8_256_GSCORE(QE) \
         }
@@ -1656,6 +1826,7 @@ void BandedPairWiseSW::smithWaterman256_8(uint8_t seq1SoA[],
             y1_256 = _mm256_blendv_epi8(y1_256, j256, cmpA); \
             _mm256_store_si256((__m256i *)(F + j * SIMD_WIDTH8), f21); \
             _mm256_store_si256((__m256i *)(H_h + j * SIMD_WIDTH8), h10); \
+            BSW8_NF_TRACK256(h10, f21, pj256) \
             h10 = h11; \
             EXT13_CELL8_256_GSCORE(QE) \
         }
@@ -2004,7 +2175,7 @@ void BandedPairWiseSW::smithWaterman256_8(uint8_t seq1SoA[],
 #undef EXT13_CELL8_256_FAST
 #undef EXT13_RUN8_256
 #undef BSW8_ASSERT_FAST8_256
-
+#undef BSW8_NF_TRACK256
 // ------------------------- AVX2 - 16 bit SIMD_LANES ---------------------------
 #define PFD 2
 void BandedPairWiseSW::getScores16(SeqPair *pairArray,
@@ -2020,10 +2191,16 @@ void BandedPairWiseSW::getScores16(SeqPair *pairArray,
 
     {
         BswOvershootGuard _g(pairArray, numPairs, SIMD_WIDTH16, guard_overshoot_);
+        compact8_ran_ = false;   // lane_compaction8_ran: this call is not an 8-bit one
         /* same-row lane compaction (bandedSWA_compact16_256.inc; see set_lane_compaction16) */
         if (compact16_groups_ > 0 && numPairs > SIMD_WIDTH16) {
-            if (cpg_) smithWatermanBatchWrapper16Compact<true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
-            else      smithWatermanBatchWrapper16Compact<false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            /* a row-free generic matrix (--meth) and CpG score inline in their own instantiations */
+            const bool ovr_ = bsw_gen_mat_ && bsw_rf_.ok;
+            if (cpg_)                       smithWatermanBatchWrapper16Compact<true, false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            else if (ovr_ && bsw_share_oe()) smithWatermanBatchWrapper16Compact<false, true, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            else if (ovr_)                  smithWatermanBatchWrapper16Compact<false, false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            else if (bsw_share_oe())        smithWatermanBatchWrapper16Compact<false, true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            else                            smithWatermanBatchWrapper16Compact<false, false, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
         } else
         if (cpg_) smithWatermanBatchWrapper16<true>(pairArray, seqBufRef, seqBufQer, numPairs, numThreads, w);
         else      smithWatermanBatchWrapper16<false>(pairArray, seqBufRef, seqBufQer, numPairs, numThreads, w);
@@ -2057,8 +2234,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
     st1 = ___rdtsc();
 #endif
 
-    uint16_t *seq1SoA = (uint16_t *)_mm_malloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t), 64);
-    uint16_t *seq2SoA = (uint16_t *)_mm_malloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t), 64);
+    uint16_t *seq1SoA = (uint16_t *)bwa_sparse_alloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t));
+    uint16_t *seq2SoA = (uint16_t *)bwa_sparse_alloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t));
 
     if (UNLIKELY(seq1SoA == NULL || seq2SoA == NULL)) {
         fprintf(stderr, "Error! Mem not allocated!!!\n");
@@ -2193,6 +2370,10 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
                 _mm256_store_si256((__m256i *)(H1 + k*SIMD_WIDTH16), tmp256);
             }
 //------------------------
+            /* The certified probe rung's band needs (set_lane_band_slack): this group runs at
+             * its widest pair's need, as a call at that width would (bsw_group_band). */
+            if (lane_band_slack_ >= 0)
+                bsize = bsw_group_band(w, pairArray + i, min_(SIMD_WIDTH16, numPairs - i), lane_band_slack_);
             uint16_t myband[SIMD_WIDTH16] __attribute__((aligned(64)));
             {
                 /* Per-lane band clamp in WIDE arithmetic, mirroring
@@ -2220,18 +2401,11 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
                 }
             }
 
-            smithWaterman256_16<CPG>(mySeq1SoA,
-                                     mySeq2SoA,
-                                     maxLen1,
-                                     maxLen2,
-                                     pairArray + i,
-                                     h0,
-                                     tid,
-                                     numPairs,
-                                     zdrop,
-                                     bsize, 
-                                     qlen,
-                                     myband);
+            /* SHARE_OE only for the non-CpG arm (see bsw_share_oe): <CPG, !CPG> is <false, true>. */
+            if (!CPG && bsw_share_oe())
+                smithWaterman256_16<CPG, !CPG>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2, pairArray + i, h0, tid, numPairs, zdrop, bsize, qlen, myband);
+            else
+                smithWaterman256_16<CPG, false>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2, pairArray + i, h0, tid, numPairs, zdrop, bsize, qlen, myband);
         }
     }
 
@@ -2249,13 +2423,13 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
 #endif
 
     // free mem
-    _mm_free(seq1SoA);
-    _mm_free(seq2SoA);
+    bwa_sparse_free(seq1SoA);
+    bwa_sparse_free(seq2SoA);
 
     return;
 }
 
-template <bool CPG>
+template <bool CPG, bool SHARE_OE>
 void BandedPairWiseSW::smithWaterman256_16(uint16_t seq1SoA[],
                                            uint16_t seq2SoA[],
                                            uint16_t nrow,
@@ -2302,7 +2476,7 @@ void BandedPairWiseSW::smithWaterman256_16(uint16_t seq1SoA[],
 
     int16_t i, j;
 
-    uint16_t tlen[SIMD_WIDTH16];
+    uint16_t tlen[SIMD_WIDTH16] __attribute((aligned(64)));
     uint16_t tail[SIMD_WIDTH16] __attribute((aligned(64)));
     uint16_t head[SIMD_WIDTH16] __attribute((aligned(64)));
 
@@ -2921,7 +3095,8 @@ template <bool S> static inline __m512i bsw8_hf_or512(__m512i f, __m512i h, __m5
         __m512i temp512 = bsw8_subs512<SIGNED8>(m11, oe_ins512);        \
         e11 = bsw8_subs512<SIGNED8>(e11, e_ins512);                     \
         e11 = bsw8_max512<SIGNED8>(temp512, e11);                       \
-        temp512 = bsw8_subs512<SIGNED8>(m11, oe_del512);                \
+        /* oe_del == oe_ins under SHARE_OE (bsw_share_oe): M - oe_del is the value above */ \
+        if (!SHARE_OE) temp512 = bsw8_subs512<SIGNED8>(m11, oe_del512); \
         f21 = bsw8_subs512<SIGNED8>(f11, e_del512);                     \
         f21 = bsw8_max512<SIGNED8>(temp512, f21);                       \
     }
@@ -3011,7 +3186,8 @@ template <bool S> static inline __m512i bsw8_hf_or512(__m512i f, __m512i h, __m5
         __m512i val512 = _mm512_subs_epu16(m11, oe_ins512);            \
         e11 = _mm512_sub_epi16(e11, e_ins512);                          \
         e11 = _mm512_max_epi16(val512, e11);                            \
-        val512 = _mm512_subs_epu16(m11, oe_del512);                    \
+        /* oe_del == oe_ins under SHARE_OE (bsw_share_oe): M - oe_del is the value above */ \
+        if (!SHARE_OE) val512 = _mm512_subs_epu16(m11, oe_del512);     \
         f21 = _mm512_sub_epi16(f11, e_del512);                          \
         f21 = _mm512_max_epi16(val512, f21);                            \
     }
@@ -3052,7 +3228,8 @@ void BandedPairWiseSW::getScores8(SeqPair *pairArray,
     {
         BswOvershootGuard _g(pairArray, numPairs, SIMD_WIDTH8, guard_overshoot_);
         /* same-row lane compaction (bandedSWA_compact512.inc; see set_lane_compaction) */
-        if (compact_groups_ > 0 && w >= compact_min_w_ && numPairs > SIMD_WIDTH8)
+        compact8_ran_ = compact_groups_ > 0 && w >= compact_min_w_ && numPairs > SIMD_WIDTH8;
+        if (compact8_ran_)
             smithWatermanBatchWrapper8Compact(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);
         else
             smithWatermanBatchWrapper8(pairArray, seqBufRef, seqBufQer, numPairs, numThreads, w);
@@ -3270,6 +3447,10 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Impl(SeqPair *pairArray,
             }
 //------------------------
             /* Banding calculation in pre-processing */
+            /* The certified probe rung's band needs (set_lane_band_slack): this group runs at
+             * its widest pair's need, as a call at that width would (bsw_group_band). */
+            if (lane_band_slack_ >= 0)
+                bsize = bsw_group_band(w, pairArray + i, min_(SIMD_WIDTH8, numPairs - i), lane_band_slack_);
             uint8_t myband[SIMD_WIDTH8] __attribute__((aligned(64)));
             {
                 /* Per-lane band clamp in WIDE arithmetic, mirroring scalarBandedSWA's
@@ -3293,17 +3474,11 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8Impl(SeqPair *pairArray,
             }
 
             (SIGNED8 ? domain_counts_.signed_batches : domain_counts_.unsigned_batches)++;
-            smithWaterman512_8Impl<SIGNED8, CPG>(mySeq1SoA,
-                                                 mySeq2SoA,
-                                                 maxLen1,
-                                                 maxLen2,
-                                                 pairArray + i,
-                                                 h0,
-                                                 tid,
-                                                 numPairs,
-                                                 zdrop,
-                                                 bsize,
-                                                 myband);
+            /* SHARE_OE only for the non-CpG arm (see bsw_share_oe): <CPG, !CPG> is <false, true>. */
+            if (!CPG && bsw_share_oe())
+                smithWaterman512_8Impl<SIGNED8, CPG, !CPG>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2, pairArray + i, h0, tid, numPairs, zdrop, bsize, myband);
+            else
+                smithWaterman512_8Impl<SIGNED8, CPG, false>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2, pairArray + i, h0, tid, numPairs, zdrop, bsize, myband);
         }
     }
 
@@ -3465,7 +3640,7 @@ static inline int bsw8_hmin_epi8_512(__m512i v)
         exit0 = _mm512_mask_mov_epi8(exit0, die64, _mm512_setzero_si512());     \
     } while (0)
 
-template <bool SIGNED8, bool CPG>
+template <bool SIGNED8, bool CPG, bool SHARE_OE>
 void BandedPairWiseSW::smithWaterman512_8Impl(uint8_t seq1SoA[],
                                               uint8_t seq2SoA[],
                                               int nrow,
@@ -3791,7 +3966,8 @@ void BandedPairWiseSW::smithWaterman512_8Impl(uint8_t seq1SoA[],
 #endif
 
         // PR 17+16: AVX-512 8-bit score pre-pass via LUT. gen_mat branch is
-        // loop-invariant: symmetric keeps the cheap XOR LUT.
+        // loop-invariant: symmetric keeps the cheap XOR LUT, formed in the cell loops (sbt_inl).
+        const bool sbt_inl = !CPG && !gen_mat;
         if (CPG) {
             // CpG arm (see "CpG arm"): the row split, then the per-cell score
             __mmask64 rowcpg;
@@ -3803,12 +3979,7 @@ void BandedPairWiseSW::smithWaterman512_8Impl(uint8_t seq1SoA[],
                 _mm512_store_si512((__m512i *)(sbt_buf + jp * SIMD_WIDTH8), sbt11);
             }
         } else if (!gen_mat) {
-            for (int jp = beg; jp < end; jp++) {
-                __m512i s2 = _mm512_load_si512((__m512i *)(seq2SoA + jp * SIMD_WIDTH8));
-                __m512i sbt11;
-                SBT_PREPASS8_XOR(s10, s2, sbt11, pmat512);
-                _mm512_store_si512((__m512i *)(sbt_buf + jp * SIMD_WIDTH8), sbt11);
-            }
+            /* no pre-pass: the cell loops form this score themselves (sbt_inl) */
         } else if (fc.rank1) {
             __mmask64 rowfreed = _mm512_cmpeq_epi8_mask(s10, frref512);
             for (int jp = beg; jp < end; jp++) {
@@ -3847,17 +4018,26 @@ void BandedPairWiseSW::smithWaterman512_8Impl(uint8_t seq1SoA[],
         __m512i nf_first512 = _mm512_set1_epi8(end - i);
         __m512i nf_last512  = _mm512_set1_epi8(beg - 1 - i);
 
-#define EXT13_CELL8_512_COMMON \
+        // SI: the column's score is formed in the cell from the symmetric XOR LUT (the
+        // !CPG && !gen_mat rows, which then skip the pre-pass) instead of loaded from sbt_buf.
+        // It is SBT_PREPASS8_XOR on the same s10 / seq2SoA column / pmat512, so the value is the
+        // one the pre-pass would have stored; only its store and reload go.
+#define EXT13_CELL8_512_COMMON(SI) \
             __m512i f11, f21, sbt11; \
             h00 = _mm512_load_si512((__m512i *)(H_h + j * SIMD_WIDTH8)); \
             f11 = _mm512_load_si512((__m512i *)(F + j * SIMD_WIDTH8)); \
-            sbt11 = _mm512_load_si512((__m512i *)(sbt_buf + j * SIMD_WIDTH8)); \
+            if (SI) { \
+                const __m512i s2_ = _mm512_load_si512((__m512i *)(seq2SoA + j * SIMD_WIDTH8)); \
+                SBT_PREPASS8_XOR(s10, s2_, sbt11, pmat512); \
+            } else { \
+                sbt11 = _mm512_load_si512((__m512i *)(sbt_buf + j * SIMD_WIDTH8)); \
+            } \
             __m512i pj512 = j512; /* pre-increment col: the masked band test and BSW8_NF_TRACK512 */ \
             j512 = _mm512_add_epi8(j512, one512); \
             MAIN_CODE8_CORE(sbt11, h00, h11, e11, f11, f21, zero512, \
                             e_ins512, oe_ins512, e_del512, oe_del512);
-#define EXT13_CELL8_512_GSCORE \
-            if (j >= minq) { \
+#define EXT13_CELL8_512_GSCORE(QE) \
+            if (QE) { \
                 __mmask64 cmp = _mm512_cmpeq_epi8_mask(j512, qlen_off512); \
                 cmp = cmp & _mm512_cmpeq_epi8_mask(tail512, qlen_off512); \
                 cmp = cmp & qlen_valid_k; \
@@ -3867,8 +4047,8 @@ void BandedPairWiseSW::smithWaterman512_8Impl(uint8_t seq1SoA[],
             }
         // Masked body: the pre-EXT-13 inline loop, with the F store zeroing from column
         // tail on (see the lane-independence note at the top of the file).
-#define EXT13_CELL8_512_MASKED { \
-            EXT13_CELL8_512_COMMON \
+#define EXT13_CELL8_512_MASKED(QE, SI) { \
+            EXT13_CELL8_512_COMMON(SI) \
             __mmask64 cmp2 = _mm512_cmpgt_epi8_mask(head512, pj512); \
             __mmask64 cmp1 = _mm512_cmpgt_epi8_mask(pj512, tail512); \
             cmp1 = cmp1 | cmp2; \
@@ -3886,7 +4066,7 @@ void BandedPairWiseSW::smithWaterman512_8Impl(uint8_t seq1SoA[],
             _mm512_store_si512((__m512i *)(H_h + j * SIMD_WIDTH8), h10); \
             BSW8_NF_TRACK512(h10, f21, pj512) \
             h10 = h11; \
-            EXT13_CELL8_512_GSCORE \
+            EXT13_CELL8_512_GSCORE(QE) \
         }
         // Debug-only (off by default) envelope guard; see BSW8_ASSERT_FAST8_128.
 #ifdef BSW8_ASSERT_ENVELOPE
@@ -3903,8 +4083,8 @@ void BandedPairWiseSW::smithWaterman512_8Impl(uint8_t seq1SoA[],
 #endif
         // Fast body: band mask empty here, so h/f stores go unmasked and the argmax
         // updates without the cmp1 (out-of-band) exclusion.
-#define EXT13_CELL8_512_FAST { \
-            EXT13_CELL8_512_COMMON \
+#define EXT13_CELL8_512_FAST(QE, SI) { \
+            EXT13_CELL8_512_COMMON(SI) \
             BSW8_ASSERT_FAST8_512(pj512, j512); \
             maxRS1 = bsw8_max512<SIGNED8>(maxRS1, h11); \
             __mmask64 cmpA = _mm512_cmpeq_epi8_mask(maxRS1, h11); \
@@ -3913,13 +4093,31 @@ void BandedPairWiseSW::smithWaterman512_8Impl(uint8_t seq1SoA[],
             _mm512_store_si512((__m512i *)(H_h + j * SIMD_WIDTH8), h10); \
             BSW8_NF_TRACK512(h10, f21, pj512) \
             h10 = h11; \
-            EXT13_CELL8_512_GSCORE \
+            EXT13_CELL8_512_GSCORE(QE) \
         }
-        for (j = beg; j < fast_lo; j++)   EXT13_CELL8_512_MASKED
-        for (j = fast_lo; j < fast_hi; j++) EXT13_CELL8_512_FAST
-        for (j = fast_hi; j < end; j++)   EXT13_CELL8_512_MASKED
-        /* EXT13_CELL8_512_* and BSW8_ASSERT_FAST8_512 stay defined: the AVX-512 lane-compaction
-         * driver (bandedSWA_compact512.inc, included after this kernel) reuses them. */
+        // Columns [lo_, hi_) through BODY, split at minq: a column below it cannot be any lane's
+        // query end, so its query-end capture is skipped (BODY(false)) instead of being tested per
+        // column. mid8_ = clamp(minq, lo_, hi_); every column runs once, in order, through the same
+        // body as before, so the split only moves the j >= minq test out of the loop. (Unrolling
+        // these loops by two, as EXT13_RUN8_256 is by four, measured slower on Zen 4 and SPR.)
+#define EXT13_RUN8_512(lo_, hi_, BODY, SI) { \
+            const int lo8_ = (lo_), hi8_ = (hi_); \
+            const int mid8_ = minq < lo8_ ? lo8_ : (minq > hi8_ ? hi8_ : minq); \
+            for (j = lo8_; j < mid8_; j++) BODY(false, SI) \
+            for (j = mid8_; j < hi8_; j++) BODY(true, SI) \
+        }
+        // The row's three column runs; SI as in EXT13_CELL8_512_COMMON (sbt_inl: this row
+        // skipped the pre-pass).
+#define EXT13_ROW8_512(SI) { \
+            EXT13_RUN8_512(beg, fast_lo, EXT13_CELL8_512_MASKED, SI) \
+            EXT13_RUN8_512(fast_lo, fast_hi, EXT13_CELL8_512_FAST, SI) \
+            EXT13_RUN8_512(fast_hi, end, EXT13_CELL8_512_MASKED, SI) \
+        }
+        if (sbt_inl) EXT13_ROW8_512(true)
+        else         EXT13_ROW8_512(false)
+        /* EXT13_CELL8_512_*, EXT13_RUN8_512, EXT13_ROW8_512 and BSW8_ASSERT_FAST8_512 stay
+         * defined: the AVX-512 lane-compaction driver (bandedSWA_compact512.inc, included after
+         * this kernel) reuses them. */
         __mmask64 cmp1 = _mm512_cmpgt_epi8_mask(head512, j512);
         __mmask64 cmp2 = _mm512_cmpgt_epi8_mask(j512, tail512);
         cmp1 = cmp1 | cmp2;
@@ -4107,6 +4305,8 @@ void BandedPairWiseSW::smithWaterman512_8Impl(uint8_t seq1SoA[],
 #undef EXT13_CELL8_512_GSCORE
 #undef EXT13_CELL8_512_MASKED
 #undef EXT13_CELL8_512_FAST
+#undef EXT13_RUN8_512
+#undef EXT13_ROW8_512
 #undef BSW8_ASSERT_FAST8_512
 #undef BSW8_NF_TRACK512
 #undef BSW8_GSCORE_NARROW512
@@ -4127,10 +4327,16 @@ void BandedPairWiseSW::getScores16(SeqPair *pairArray,
 
     {
         BswOvershootGuard _g(pairArray, numPairs, SIMD_WIDTH16, guard_overshoot_);
+        compact8_ran_ = false;   // lane_compaction8_ran: this call is not an 8-bit one
         /* same-row lane compaction (bandedSWA_compact16_512.inc; see set_lane_compaction16) */
         if (compact16_groups_ > 0 && numPairs > SIMD_WIDTH16) {
-            if (cpg_) smithWatermanBatchWrapper16Compact<true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
-            else      smithWatermanBatchWrapper16Compact<false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            /* a row-free generic matrix (--meth) and CpG score inline in their own instantiations */
+            const bool ovr_ = bsw_gen_mat_ && bsw_rf_.ok;
+            if (cpg_)                       smithWatermanBatchWrapper16Compact<true, false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            else if (ovr_ && bsw_share_oe()) smithWatermanBatchWrapper16Compact<false, true, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            else if (ovr_)                  smithWatermanBatchWrapper16Compact<false, false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            else if (bsw_share_oe())        smithWatermanBatchWrapper16Compact<false, true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            else                            smithWatermanBatchWrapper16Compact<false, false, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
         } else
         if (cpg_) smithWatermanBatchWrapper16<true>(pairArray, seqBufRef, seqBufQer, numPairs, numThreads, w);
         else      smithWatermanBatchWrapper16<false>(pairArray, seqBufRef, seqBufQer, numPairs, numThreads, w);
@@ -4164,8 +4370,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
     st1 = ___rdtsc();
 #endif
 
-    uint16_t *seq1SoA = (uint16_t *)_mm_malloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t), 64);
-    uint16_t *seq2SoA = (uint16_t *)_mm_malloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t), 64);
+    uint16_t *seq1SoA = (uint16_t *)bwa_sparse_alloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t));
+    uint16_t *seq2SoA = (uint16_t *)bwa_sparse_alloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t));
 
     if (UNLIKELY(seq1SoA == NULL || seq2SoA == NULL)) {
         fprintf(stderr, "Error! Mem not allocated!!!\n");
@@ -4310,6 +4516,10 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
 //------------------------
 
             /* Banding calculation in pre-processing */
+            /* The certified probe rung's band needs (set_lane_band_slack): this group runs at
+             * its widest pair's need, as a call at that width would (bsw_group_band). */
+            if (lane_band_slack_ >= 0)
+                bsize = bsw_group_band(w, pairArray + i, min_(SIMD_WIDTH16, numPairs - i), lane_band_slack_);
             uint16_t myband[SIMD_WIDTH16] __attribute__((aligned(64)));
             {
                 /* Per-lane band clamp in WIDE arithmetic, mirroring
@@ -4337,18 +4547,11 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
                 }
             }
 
-            smithWaterman512_16<CPG>(mySeq1SoA,
-                                     mySeq2SoA,
-                                     maxLen1,
-                                     maxLen2,
-                                     pairArray + i,
-                                     h0,
-                                     tid,
-                                     numPairs,
-                                     zdrop,
-                                     bsize,
-                                     qlen,
-                                     myband);
+            /* SHARE_OE only for the non-CpG arm (see bsw_share_oe): <CPG, !CPG> is <false, true>. */
+            if (!CPG && bsw_share_oe())
+                smithWaterman512_16<CPG, !CPG>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2, pairArray + i, h0, tid, numPairs, zdrop, bsize, qlen, myband);
+            else
+                smithWaterman512_16<CPG, false>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2, pairArray + i, h0, tid, numPairs, zdrop, bsize, qlen, myband);
         }
     }
 
@@ -4366,13 +4569,13 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
 #endif
 
     // free mem
-    _mm_free(seq1SoA);
-    _mm_free(seq2SoA);
+    bwa_sparse_free(seq1SoA);
+    bwa_sparse_free(seq2SoA);
 
     return;
 }
 
-template <bool CPG>
+template <bool CPG, bool SHARE_OE>
 void BandedPairWiseSW::smithWaterman512_16(uint16_t seq1SoA[],
                                            uint16_t seq2SoA[],
                                            uint16_t nrow,
@@ -4431,7 +4634,7 @@ void BandedPairWiseSW::smithWaterman512_16(uint16_t seq1SoA[],
 
     int16_t i, j;
 
-    uint16_t tlen[SIMD_WIDTH16];
+    uint16_t tlen[SIMD_WIDTH16] __attribute((aligned(64)));
     uint16_t tail[SIMD_WIDTH16] __attribute((aligned(64)));
     uint16_t head[SIMD_WIDTH16] __attribute((aligned(64)));
 
@@ -5156,8 +5359,11 @@ static inline __m128i shuffle_lut_lowidx8(__m128i tbl, __m128i idx)
         __m128i val128  = _mm_max_epi16(temp128, zero128);              \
         e11 = _mm_sub_epi16(e11, e_ins128);                             \
         e11 = _mm_max_epi16(val128, e11);                               \
-        temp128 = _mm_sub_epi16(m11, oe_del128);                        \
-        val128  = _mm_max_epi16(temp128, zero128);                      \
+        /* oe_del == oe_ins under SHARE_OE (bsw_share_oe): M - oe_del is the value above */ \
+        if (!SHARE_OE) {                                                \
+            temp128 = _mm_sub_epi16(m11, oe_del128);                    \
+            val128  = _mm_max_epi16(temp128, zero128);                  \
+        }                                                               \
         f21 = _mm_sub_epi16(f11, e_del128);                             \
         f21 = _mm_max_epi16(val128, f21);                              \
     }
@@ -5196,11 +5402,17 @@ void BandedPairWiseSW::getScores16(SeqPair *pairArray,
     xassert(this->m != 7 || cpg_, "bandedSWA: a 7-code kernel object needs set_meth_cpg before getScores");
     {
         BswOvershootGuard _g(pairArray, numPairs, SIMD_WIDTH16, guard_overshoot_);
+        compact8_ran_ = false;   // lane_compaction8_ran: this call is not an 8-bit one
 #if defined(__aarch64__)
         /* same-row lane compaction (bandedSWA_compact16.inc; see set_lane_compaction16) */
         if (compact16_groups_ > 0 && numPairs > SIMD_WIDTH16) {
-            if (cpg_) smithWatermanBatchWrapper16Compact<true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
-            else      smithWatermanBatchWrapper16Compact<false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            /* a row-free generic matrix (--meth) and CpG score inline in their own instantiations */
+            const bool ovr_ = bsw_gen_mat_ && bsw_rf_.ok;
+            if (cpg_)                       smithWatermanBatchWrapper16Compact<true, false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            else if (ovr_ && bsw_share_oe()) smithWatermanBatchWrapper16Compact<false, true, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            else if (ovr_)                  smithWatermanBatchWrapper16Compact<false, false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            else if (bsw_share_oe())        smithWatermanBatchWrapper16Compact<false, true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
+            else                            smithWatermanBatchWrapper16Compact<false, false, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact16_groups_, compact16_rows_);
         } else
 #endif
         if (cpg_) smithWatermanBatchWrapper16<true>(pairArray, seqBufRef, seqBufQer, numPairs, numThreads, w);
@@ -5235,8 +5447,8 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
     st1 = ___rdtsc();
 #endif
 
-    uint16_t *seq1SoA = (uint16_t *)_mm_malloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t), 64);
-    uint16_t *seq2SoA = (uint16_t *)_mm_malloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t), 64);
+    uint16_t *seq1SoA = (uint16_t *)bwa_sparse_alloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t));
+    uint16_t *seq2SoA = (uint16_t *)bwa_sparse_alloc((size_t)MAX_SEQ_LEN16 * SIMD_WIDTH16 * numThreads * sizeof(uint16_t));
     if (UNLIKELY(seq1SoA == NULL || seq2SoA == NULL)) {
         fprintf(stderr, "Error! Mem not allocated!!!\n");
         exit(EXIT_FAILURE);
@@ -5416,6 +5628,10 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
                 _mm_store_si128((__m128i *)(H1 + k*SIMD_WIDTH16), tmp128);
             }           
 //------------------------
+            /* The certified probe rung's band needs (set_lane_band_slack): this group runs at
+             * its widest pair's need, as a call at that width would (bsw_group_band). */
+            if (lane_band_slack_ >= 0)
+                bsize = bsw_group_band(w, pairArray + i, min_(SIMD_WIDTH16, numPairs - i), lane_band_slack_);
             uint16_t myband[SIMD_WIDTH16] __attribute__((aligned(64)));
             {
                 /* Per-lane band clamp in WIDE arithmetic, mirroring
@@ -5443,18 +5659,11 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
                 }
             }
 
-            smithWaterman128_16<CPG>(mySeq1SoA,
-                                     mySeq2SoA,
-                                     maxLen1,
-                                     maxLen2,
-                                     pairArray + i,
-                                     h0,
-                                     tid,
-                                     numPairs,
-                                     zdrop,
-                                     bsize,
-                                     qlen,
-                                     myband);
+            /* SHARE_OE only for the non-CpG arm (see bsw_share_oe): <CPG, !CPG> is <false, true>. */
+            if (!CPG && bsw_share_oe())
+                smithWaterman128_16<CPG, !CPG>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2, pairArray + i, h0, tid, numPairs, zdrop, bsize, qlen, myband);
+            else
+                smithWaterman128_16<CPG, false>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2, pairArray + i, h0, tid, numPairs, zdrop, bsize, qlen, myband);
         }
     }
 
@@ -5472,13 +5681,13 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
 #endif
 
     // free mem
-    _mm_free(seq1SoA);
-    _mm_free(seq2SoA);
+    bwa_sparse_free(seq1SoA);
+    bwa_sparse_free(seq2SoA);
 
     return;
 }
 
-template <bool CPG>
+template <bool CPG, bool SHARE_OE>
 void BandedPairWiseSW::smithWaterman128_16(uint16_t seq1SoA[],
                                            uint16_t seq2SoA[],
                                            uint16_t nrow,
@@ -5541,7 +5750,7 @@ void BandedPairWiseSW::smithWaterman128_16(uint16_t seq1SoA[],
      * on arm64 (sxth/sbfiz in the cell loop); values are bounded by nrow/ncol. */
     int i, j;
 
-    uint16_t tlen[SIMD_WIDTH16];
+    uint16_t tlen[SIMD_WIDTH16] __attribute((aligned(64)));
     uint16_t tail[SIMD_WIDTH16] __attribute((aligned(64)));
     uint16_t head[SIMD_WIDTH16] __attribute((aligned(64)));
 
@@ -6157,7 +6366,8 @@ void BandedPairWiseSW::smithWaterman128_16(uint16_t seq1SoA[],
         __m128i temp128 = _mm_subs_epu8(m11, oe_ins128);                \
         e11 = _mm_subs_epu8(e11, e_ins128);                            \
         e11 = _mm_max_epu8(temp128, e11);                               \
-        temp128 = _mm_subs_epu8(m11, oe_del128);                        \
+        /* oe_del == oe_ins under SHARE_OE (bsw_share_oe): M - oe_del is the value above */ \
+        if (!SHARE_OE) temp128 = _mm_subs_epu8(m11, oe_del128);         \
         f21 = _mm_subs_epu8(f11, e_del128);                            \
         f21 = _mm_max_epu8(temp128, f21);                               \
     }
@@ -6468,7 +6678,8 @@ static inline void bsw8_hband128(__m128i head128, __m128i tail128, __m128i *band
 #define BSW8_SK_S2(m_, f_, ti_, fo_, mf_)                                     \
     {                                                                       \
         ti_ = _mm_subs_epu8(m_, oe_ins128);                                 \
-        fo_ = _mm_max_epu8(_mm_subs_epu8(m_, oe_del128), _mm_subs_epu8(f_, e_del128)); \
+        /* under SHARE_OE (bsw_share_oe) M - oe_del is ti_ */             \
+        fo_ = _mm_max_epu8(SHARE_OE ? ti_ : _mm_subs_epu8(m_, oe_del128), _mm_subs_epu8(f_, e_del128)); \
         mf_ = _mm_max_epu8(m_, f_);                                         \
     }
 // the finish of column j, masked form (the rest of DP_CELL_BODY8_128)
@@ -6582,12 +6793,15 @@ void BandedPairWiseSW::getScores8(SeqPair *pairArray,
     static_assert(SIMD_WIDTH8 == 16 && SIMD_WIDTH16 == 8, "SSE/NEON kernel requires 16x8-bit and 8x16-bit lanes");
     {
         BswOvershootGuard _g(pairArray, numPairs, SIMD_WIDTH8, guard_overshoot_);
+        compact8_ran_ = false;
 #if defined(__aarch64__)
         /* same-row lane compaction (bandedSWA_compact.inc; see set_lane_compaction) */
         if (compact_groups_ > 0 && w >= compact_min_w_ && numPairs > SIMD_WIDTH8)
         {
-            if (cpg_) smithWatermanBatchWrapper8Compact<true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);
-            else      smithWatermanBatchWrapper8Compact<false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);
+            compact8_ran_ = true;
+            if (cpg_)                smithWatermanBatchWrapper8Compact<true, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);
+            else if (bsw_share_oe()) smithWatermanBatchWrapper8Compact<false, true>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);
+            else                     smithWatermanBatchWrapper8Compact<false, false>(pairArray, seqBufRef, seqBufQer, numPairs, w, compact_groups_);
         } else
 #endif
         {
@@ -6855,6 +7069,10 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
                 _mm_store_si128((__m128i *)(H1 + k*SIMD_WIDTH8), tmp128);
             }
 //------------------------
+            /* The certified probe rung's band needs (set_lane_band_slack): this group runs at
+             * its widest pair's need, as a call at that width would (bsw_group_band). */
+            if (lane_band_slack_ >= 0)
+                bsize = bsw_group_band(w, pairArray + i, min_(SIMD_WIDTH8, numPairs - i), lane_band_slack_);
             uint8_t myband[SIMD_WIDTH8] __attribute__((aligned(64)));
             {
                 // Per-lane band clamp, mirroring scalarBandedSWA's "adjust $w if it is
@@ -6894,17 +7112,11 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
                 }
             }
 
-            smithWaterman128_8<CPG>(mySeq1SoA,
-                                    mySeq2SoA,
-                                    maxLen1,
-                                    maxLen2,
-                                    pairArray + i,
-                                    h0,
-                                    tid,
-                                    numPairs,
-                                    zdrop,
-                                    bsize,
-                                    myband);         
+            /* SHARE_OE only for the non-CpG arm (see bsw_share_oe): <CPG, !CPG> is <false, true>. */
+            if (!CPG && bsw_share_oe())
+                smithWaterman128_8<CPG, !CPG>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2, pairArray + i, h0, tid, numPairs, zdrop, bsize, myband);
+            else
+                smithWaterman128_8<CPG, false>(mySeq1SoA, mySeq2SoA, maxLen1, maxLen2, pairArray + i, h0, tid, numPairs, zdrop, bsize, myband);
         }
     }
 #if RDT
@@ -6933,7 +7145,7 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
 #undef BSW8_NF_TRACK
 #define BSW8_NF_TRACK(hs_, fs_, pj_) BSW8_NF_TRACK_ON(hs_, fs_, pj_)
 #endif
-template <bool CPG>
+template <bool CPG, bool SHARE_OE>
 void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
                                           uint8_t seq2SoA[],
                                           int nrow,
@@ -7656,8 +7868,8 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
         // row (ierow), and the z-drop test — all done in wide scalars so row
         // distances that exceed int8 for long reads are handled exactly.
         //
-        // On Apple silicon, run the block only on rows where some lane can
-        // actually change:
+        // Apple, -DBSW8_ROW_LEAN=0: run the block only on rows where some lane
+        // can actually change:
         //   * xrow / best_abs change only where cmp is set (the lane's max
         //     advanced this row; both updates are masked by cmp);
         //   * gbest_abs / ierow change only where qfire128 is set;
@@ -7674,14 +7886,14 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
         // was roughly a third of it.
         // Byte-identical: when the gate is clear every store below is a no-op.
         //
-        // Apple silicon only. The gate is a win there (+1 to +2.5% on the
-        // isolated kernel) but a loss on Neoverse V2 (-0.5 to -1.5%): on the
-        // extension batches of 100K real WGS pairs (HG00096, hg38; Graviton 4,
-        // band w = 100) it is open on ~89% of rows,
+        // Apple silicon built with -DBSW8_ROW_LEAN=0 only. The gate is a win
+        // there (+1 to +2.5% on the isolated kernel) but a loss on Neoverse V2
+        // (-0.5 to -1.5%): on the extension batches of 100K real WGS pairs
+        // (HG00096, hg38; Graviton 4, w = 100) it is open on ~89% of rows,
         // because among 16 lanes some lane's max almost always advanced or
         // reached its query end, so it skips little and adds a reduction and a
-        // poorly predicted branch. Other aarch64 targets use the BSW8_ROW_LEAN
-        // epilogue above; x86 runs this block on every row, as before.
+        // poorly predicted branch. Default aarch64 builds (Apple included) use
+        // the BSW8_ROW_LEAN epilogue above; x86 runs this block on every row.
         // NOTE: do not gate on APPLE_SILICON here -- simd_compat.h defines
         // it as 1 for EVERY aarch64/NEON build (it is the codebase-wide NEON
         // synonym), so it is true on Graviton too and cannot express "Apple only".
@@ -8078,6 +8290,19 @@ extern "C" IBandedPairWiseSW *make_bsw_kernel_m(
 {
     return new BandedPairWiseSW(o_del, e_del, o_ins, e_ins, zdrop, end_bonus,
                                 mat, w_match, w_mismatch, numThreads, m);
+}
+
+/* As make_bsw_kernel_m, run in the scratch slab `scratch` of `scratch_bytes` bytes when the
+ * constructor accepts it (mangled to make_bsw_kernel_m_scratch_<tier>). */
+extern "C" IBandedPairWiseSW *make_bsw_kernel_m_scratch(
+    int o_del, int e_del, int o_ins, int e_ins, int zdrop,
+    int end_bonus, const int8_t *mat,
+    int8_t w_match, int8_t w_mismatch, int numThreads, int m,
+    void *scratch, size_t scratch_bytes)
+{
+    return new BandedPairWiseSW(o_del, e_del, o_ins, e_ins, zdrop, end_bonus,
+                                mat, w_match, w_mismatch, numThreads, m,
+                                BswScratch(scratch, scratch_bytes));
 }
 
 /* Test-only hook: the BSW8_ROW_LEAN setting this copy of the TU was built with,

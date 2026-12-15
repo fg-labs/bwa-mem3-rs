@@ -186,9 +186,11 @@ endif
 endif
 
 # TESTING_BUILD=1 defines BWAMEM3_TESTING which enables test-only injection
-# hooks (BWAMEM3_TESTING_HOST_TIER env var read by simd_dispatch.cpp). Used
-# by test/regression/host_floor_enforce.sh. Production builds leave this
-# unset; integration tests build with `make TESTING_BUILD=1`.
+# hooks read by simd_dispatch.cpp: BWAMEM3_TESTING_HOST_TIER (simulate an older
+# host) and BWAMEM3_TESTING_NO_SCALAR_EXT (simulate an AVX2 host that hides
+# BMI1/BMI2/LZCNT/MOVBE/POPCNT). Used by test/regression/host_floor_enforce.sh.
+# Production builds leave this unset; integration tests build with
+# `make TESTING_BUILD=1`.
 ifneq ($(TESTING_BUILD),)
     CXXFLAGS += -DBWAMEM3_TESTING
 endif
@@ -510,14 +512,14 @@ OBJS=		src/fastmap.o src/bwtindex.o src/utils.o src/kthread.o \
 			src/kstring.o src/bntseq.o src/bwamem.o src/seed_order.o src/profiling.o \
 			src/compat_target.o \
 			src/FMI_search.o src/fmi_seed_api.o src/read_index_ele.o src/bwamem_pair.o src/bwa.o \
-			src/bwamem_extra.o src/kopen.o src/bam_writer.o src/meth_bam.o \
+			src/bwamem_extra.o src/kopen.o src/bam_writer.o src/hts_output.o src/meth_bam.o \
 			src/meth_xm.o src/meth_opts.o src/meth_model.o \
 			src/packed_text.o src/fm_index_writer.o src/index_prelude.o \
 			src/system.o src/libsais_build.o \
-			src/bwa_shm.o src/bwa_hugepages.o src/bwa_thp.o src/simd_dispatch.o \
+			src/bwa_shm.o src/bwa_hugepages.o src/bwa_thp.o src/bwa_sparse_buf.o src/simd_dispatch.o \
 			src/fast_reader.o src/fast_reader_bseq.o src/fr_fastq.o src/stage_prof.o \
 			src/smem_dedup.o src/lockstep_width.o src/read_memo.o src/rescue_band.o \
-			src/alt_lift.o
+			src/rescue_band_avx512.o src/alt_lift.o
 
 # Kernel TUs (bandedSWA, kswv, ksw, sam_encode) are compiled per-tier on x86
 # and linked directly via KERNEL_TIER_OBJS_LINK. The dispatch wrappers in
@@ -541,22 +543,33 @@ STANDALONE_TESTS = kswv_nrow_zero_test kswv_freed_cell_test \
                    bandedswa_high_h0_zdrop_test bandedswa_negative_h0_test \
                    shm_section_find_test \
                    shm_pack_round_trip_test shm_lock_destroy_test \
-                   shm_stage_test shm_thp_advise_test \
-                   kt_for_pool_test bns_zero_calloc_test \
+                   shm_stage_test shm_seed_jump_test shm_span_alloc_test shm_thp_advise_test \
+                   shm_fallback_layout_test \
+                   kt_for_pool_test bns_zero_calloc_test meth_restore_order_test \
+                   index_load_timing_test \
                    err_fgets_eof_test \
                    kernel_padded_lane_uninit_test bam_rec_scratch_test \
                    detect_sa_compx_test nst_nt4_decode_test \
                    read_arena_overflow_test packed_text_neg_nbases_test \
                    packed_text_overflow_nbases_test \
                    mem_gen_alt_zero_calloc_test srtgg_grow_multi_test \
-                   kopen_pipe_status_test cli_arg_safety_test \
+                   kopen_pipe_status_test cli_arg_safety_test sidecar_oom_test \
                    pwrite_all_status_test x86_soa_pack_test
 STANDALONE_TEST_OBJS = $(STANDALONE_TESTS:%=test/%.o)
 
-# shm_pack_round_trip_test, shm_stage_test and shm_thp_advise_test are excluded
+# The shm pack/stage/seed/span-allocation/THP tests below are excluded
 # from `test:` because they need a phiX index: test/run_unit_tests.sh runs them
 # after test/shm_pack_round_trip_test.sh has built it.
-STANDALONE_TESTS_IN_TEST_TARGET = $(filter-out shm_pack_round_trip_test shm_stage_test shm_thp_advise_test,$(STANDALONE_TESTS))
+STANDALONE_TESTS_IN_TEST_TARGET = $(filter-out shm_pack_round_trip_test shm_stage_test shm_seed_jump_test shm_span_alloc_test shm_thp_advise_test,$(STANDALONE_TESTS))
+
+# Scalar extensions every AVX2 CPU has (Haswell 2013+, every Zen): BMI1/BMI2
+# (andn, shlx/shrx, bzhi, ...), LZCNT, MOVBE and POPCNT. The avx2 and avx512bw
+# tiers (the non-kernel TUs and the kernels) are built with them, and the
+# start-up host check (simd_dispatch.cpp) requires them for those tiers, so a VM
+# that exposes AVX2 but masks BMI is refused cleanly. The sse41/sse42/avx kernel
+# tiers keep their plain baseline. No FMA: it would let the compiler contract
+# floating-point a*b+c and change output.
+X86_SCALAR_EXT_FLAGS = -mbmi -mbmi2 -mlzcnt -mmovbe -mpopcnt
 
 # Architecture-specific builds (x86 only, ARM uses default from above)
 ifeq ($(IS_ARM),)
@@ -570,7 +583,7 @@ else ifeq ($(arch),avx2)
 	ifeq ($(CXX), icpc)
 		ARCH_FLAGS=-march=core-avx2 #-xCORE-AVX2
 	else
-		ARCH_FLAGS=-mavx2
+		ARCH_FLAGS=-mavx2 $(X86_SCALAR_EXT_FLAGS)
 	endif
 else ifeq ($(arch),avx512)
 	# Legacy alias for arch=avx512bw (preserved for backward compat with
@@ -580,7 +593,7 @@ else ifeq ($(arch),avx512)
 	ifeq ($(CXX), icpc)
 		ARCH_FLAGS=-xCORE-AVX512 -qopt-zmm-usage=low
 	else
-		ARCH_FLAGS=-mavx512f -mavx512bw -mprefer-vector-width=256
+		ARCH_FLAGS=-mavx512f -mavx512bw -mprefer-vector-width=256 $(X86_SCALAR_EXT_FLAGS)
 	endif
 else ifeq ($(arch),avx512bw)
 	# Explicit BW target: double the lane width vs AVX2 (64x8-bit / 32x16-bit).
@@ -610,7 +623,7 @@ else ifeq ($(arch),avx512bw)
 	ifeq ($(CXX), icpc)
 		ARCH_FLAGS=-xCORE-AVX512 -qopt-zmm-usage=low
 	else
-		ARCH_FLAGS=-mavx512f -mavx512bw -mprefer-vector-width=256
+		ARCH_FLAGS=-mavx512f -mavx512bw -mprefer-vector-width=256 $(X86_SCALAR_EXT_FLAGS)
 	endif
 else ifeq ($(arch),native)
 	ARCH_FLAGS=-march=native
@@ -664,7 +677,40 @@ endif
 DEFAULT_BUILD_GOAL ?= all
 .DEFAULT_GOAL := $(DEFAULT_BUILD_GOAL)
 
-CXXFLAGS+=	-g -O3 -std=gnu++14 -fpermissive $(ARCH_FLAGS) $(ASAN_FLAGS) $(LIBSAIS_OPENMP_CFLAGS) $(EXTRA_CXXFLAGS) #-Wall ##-xSSE2
+# x86: start the functions the compiler emits for bwa-mem3's own C and C++ TUs
+# on a 64-byte boundary (CXXFLAGS, SRC_CFLAGS and the per-tier kernels'
+# BASE_CXXFLAGS, so the test objects built from those flag sets get it too;
+# libsais and the vendored libraries keep their own flags). The exceptions are
+# the few functions the compiler makes itself (static-initializer, TLS-init and
+# OpenMP reduction thunks), which keep the default.
+#
+# The hot SIMD kernels' loops are sensitive to their phase against 64-byte fetch
+# blocks, and at the default 16-byte function alignment that phase follows link
+# order, so a commit that only grows an unrelated function can move a kernel
+# and change its speed with byte-identical instructions. Measured on a Zen 3
+# host (EPYC 7R13, AVX2 tier, clang 19.1.7, hg38, 5M-pair WGS slice, -t 16): a
+# change confined to the seeding code moved the AVX2 mate-rescue kernel from a
+# 64-byte-aligned start to 32 mod 64, and mate rescue took 7% more time (0.6%
+# more whole-run CPU); with this flag on both builds the difference was gone.
+# With the flag a function's address still moves when earlier code grows, but
+# only in 64-byte steps, so its phase within a 64-byte block stays the same.
+# The flag covers every function, not only the kernel TUs, because the hot
+# non-kernel functions (seeding, chaining, SAM formatting) shift with link
+# order the same way. Code placement only: the instructions are unchanged.
+# arm64 keeps the default alignment.
+#
+# The flag against no flag was A/B'd on the same host on each x86 tier (Zen 4
+# AVX-512BW and forced AVX2, Sapphire Rapids AVX-512BW, Zen 3 AVX2; clang
+# 19.1.7, hg38 5M-read WGS runs): whole-run CPU moved by less than 0.4% on Zen
+# 4 and Sapphire Rapids, about the size of the identical-binary A/A, and on Zen
+# 3 three runs disagreed (-0.6% to +0.7% paired-end; one --meth run +1.5%).
+#
+# `make CODE_ALIGN_FLAGS=` builds with the compiler's default alignment. A
+# command-line CXXFLAGS replaces the flag for the non-kernel C++ TUs, as it
+# does their -O3.
+CODE_ALIGN_FLAGS := $(if $(IS_ARM),,-falign-functions=64)
+
+CXXFLAGS+=	-g -O3 -std=gnu++14 -fpermissive $(ARCH_FLAGS) $(CODE_ALIGN_FLAGS) $(ASAN_FLAGS) $(LIBSAIS_OPENMP_CFLAGS) $(EXTRA_CXXFLAGS) #-Wall ##-xSSE2
 
 # The C TUs in $(OBJS) (src/fast_reader*.c, src/fr_fastq.c: the FASTQ reader)
 # get the C++ TUs' -g -O3 and $(ARCH_FLAGS). Outside sanitizer builds nothing
@@ -675,15 +721,14 @@ CXXFLAGS+=	-g -O3 -std=gnu++14 -fpermissive $(ARCH_FLAGS) $(ASAN_FLAGS) $(LIBSAI
 # keeps sanitizer builds at their -O1. To change the reader's flags, e.g. to
 # debug it at -O0, use EXTRA_CFLAGS, which comes last.
 #
-# Not every C++ build mode reaches these TUs: COVERAGE=1 leaves them
-# uninstrumented (as it always has), and EXTRA_CXXFLAGS, which carries the PGO
-# and legacy lto-build flags, is C++ only. libsais is not compiled by .c.o and
-# keeps LIBSAIS_CFLAGS.
-SRC_CFLAGS = -g -O3 $(ARCH_FLAGS) $(ASAN_FLAGS) $(EXTRA_CFLAGS)
+# COVERAGE=1 augments these flags below, as it does for the C++ TUs.
+# EXTRA_CXXFLAGS, which carries the PGO and legacy lto-build flags, is C++ only.
+# libsais is not compiled by .c.o and keeps LIBSAIS_CFLAGS.
+SRC_CFLAGS = -g -O3 $(ARCH_FLAGS) $(CODE_ALIGN_FLAGS) $(ASAN_FLAGS) $(EXTRA_CFLAGS)
 
 # CXXFLAGS used for per-tier kernel TU compilation. Must NOT contain any
 # -m... ISA flag — each per-tier rule appends the right one.
-BASE_CXXFLAGS = -g -O3 -std=gnu++14 -fpermissive $(ASAN_FLAGS) $(LIBSAIS_OPENMP_CFLAGS) $(EXTRA_CXXFLAGS)
+BASE_CXXFLAGS = -g -O3 -std=gnu++14 -fpermissive $(CODE_ALIGN_FLAGS) $(ASAN_FLAGS) $(LIBSAIS_OPENMP_CFLAGS) $(EXTRA_CXXFLAGS)
 
 # Header-dependency generation. Every compile emits a sidecar .d listing the
 # headers that TU actually included, which is `-include`d at the bottom of this
@@ -705,8 +750,14 @@ DEPFLAGS = -MMD -MP
 KERNEL_FLAGS_sse41    = -march=x86-64 -msse4.1
 KERNEL_FLAGS_sse42    = -march=x86-64 -msse4.2 -mpopcnt
 KERNEL_FLAGS_avx      = -march=x86-64 -mavx -mpopcnt
-KERNEL_FLAGS_avx2     = -march=x86-64 -mavx -mavx2 -mpopcnt
-KERNEL_FLAGS_avx512bw = -march=x86-64 -mavx -mavx2 -mavx512f -mavx512bw -mpopcnt
+KERNEL_FLAGS_avx2     = -march=x86-64 -mavx -mavx2 $(X86_SCALAR_EXT_FLAGS)
+# The avx512bw kernels also get VL and DQ (128/256-bit EVEX forms, 16 more vector registers,
+# mask ops on the narrower widths): every CPU with AVX-512BW has both (Skylake-SP onward, Zen 4),
+# and the dispatcher (bwamem3_x86_kernel_tier in src/simd_dispatch.cpp) requires all three
+# before it picks this tier. Only the kernel objects get them: the arch=avx512bw ARCH_FLAGS
+# (the non-kernel code) stay at F and BW (plus X86_SCALAR_EXT_FLAGS), and that build's host-floor
+# check asks for BW and the scalar extensions only.
+KERNEL_FLAGS_avx512bw = -march=x86-64 -mavx -mavx2 -mavx512f -mavx512bw -mavx512vl -mavx512dq $(X86_SCALAR_EXT_FLAGS)
 
 # Source files compiled at every tier on x86_64.
 KERNEL_SRCS = src/bandedSWA.cpp src/kswv.cpp src/ksw.cpp src/sam_encode.cpp
@@ -724,7 +775,7 @@ else
         $(patsubst src/%.cpp,src/%.avx512bw.o,$(KERNEL_SRCS))
 endif
 
-# COVERAGE=1 augments CXXFLAGS/BASE_CXXFLAGS/LDFLAGS with --coverage and
+# COVERAGE=1 augments CXXFLAGS/BASE_CXXFLAGS/SRC_CFLAGS/LDFLAGS with --coverage and
 # overrides -O3 with $(COVERAGE_OPT). Not part of any shipped binary.
 #
 # COVERAGE_OPT defaults to -O0, so gcov line numbers correspond 1:1 with source
@@ -747,6 +798,7 @@ COVERAGE_FLAGS = $(COVERAGE_OPT) --coverage
 ifneq ($(COVERAGE),)
     CXXFLAGS      += $(COVERAGE_FLAGS)
     BASE_CXXFLAGS += $(COVERAGE_FLAGS)
+    SRC_CFLAGS    += $(COVERAGE_FLAGS)
     LDFLAGS       += --coverage
 endif
 
@@ -959,6 +1011,14 @@ src/%.avx2.o: src/%.cpp
 src/%.avx512bw.o: src/%.cpp
 	$(CXX) -c $(BASE_CXXFLAGS) $(LTO_CFLAGS) $(KERNEL_FLAGS_avx512bw) $(CPPFLAGS) -DKERNEL_VARIANT=_avx512bw $(INCLUDES) $(DEPFLAGS) $< -o $@
 
+# The 64-lane AVX-512BW banded rescue kernel (src/rescue_band_avx512.h): one object in $(OBJS),
+# built at the AVX-512BW tier's ISA on x86 whatever the floor, since rescue_band.cpp calls it
+# only when the process runs at that tier. On arm64 it compiles to nothing (the generic rule).
+ifeq ($(IS_ARM),)
+src/rescue_band_avx512.o: src/rescue_band_avx512.cpp
+	$(CXX) -c $(BASE_CXXFLAGS) $(LTO_CFLAGS) $(KERNEL_FLAGS_avx512bw) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
+endif
+
 NATIVE_KERNEL_OBJS = src/kswv.native.o src/bandedSWA.native.o
 
 # Extra compile flags for a test TU that defines its own calloc (today
@@ -1039,6 +1099,15 @@ all:$(EXE)
 # fires on EVERY host below the build floor — sse42, sse41, scalar,
 # cross-family — not just one tier below. Verified empirically with
 # the BWAMEM3_TESTING_HOST_TIER injection test.
+#
+# The scalar extensions (X86_SCALAR_EXT_FLAGS) are the exception: plain scalar
+# code does get them (andn for x & ~y, shlx for a variable shift, movbe for a
+# byte swap, popcnt), and the precheck is what tests the host for them. So this
+# TU drops all five again (the negation is derived from the list, so the two
+# cannot drift); the vector ISA, and with it g_build_tier, stays.
+ifeq ($(IS_ARM),)
+src/simd_dispatch.o: CXXFLAGS += $(patsubst -m%,-mno-%,$(X86_SCALAR_EXT_FLAGS))
+endif
 
 # Regenerate src/version.h on every invocation, but only touch the file
 # (and thus trigger a main.o rebuild) when the string actually changed.
@@ -1213,8 +1282,20 @@ shm_lock_destroy_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/shm_lock_destr
 shm_stage_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/shm_stage_test.o
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/shm_stage_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
 
+shm_seed_jump_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/shm_seed_jump_test.o
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/shm_seed_jump_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
+
+shm_span_alloc_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/shm_span_alloc_test.o
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/shm_span_alloc_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
+
+shm_fallback_layout_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/shm_fallback_layout_test.o
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/shm_fallback_layout_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
+
 shm_thp_advise_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/shm_thp_advise_test.o
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/shm_thp_advise_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
+
+index_load_timing_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/index_load_timing_test.o
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/index_load_timing_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
 
 kt_for_pool_test: $(BWA_LIB) $(HTS_LIB) test/kt_for_pool_test.o
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/kt_for_pool_test.o $(BWA_LIB) $(LIBS) -o $@
@@ -1237,6 +1318,16 @@ kopen_pipe_status_test: $(BWA_LIB) $(HTS_LIB) test/kopen_pipe_status_test.o
 cli_arg_safety_test: $(BWA_LIB) $(HTS_LIB) test/cli_arg_safety_test.o
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/cli_arg_safety_test.o $(BWA_LIB) $(LIBS) -o $@
 
+# Includes bwa.cpp with TU-local allocation hooks; its production-source coverage
+# merges with libbwa.a's counters without interposing on other tests.
+# The test defines every bwa.cpp symbol itself (via #include), so it links only
+# because the archive member bwa.o is never pulled from libbwa.a.
+sidecar_oom_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/sidecar_oom_test.o
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/sidecar_oom_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
+
+test/sidecar_oom_test.o: test/sidecar_oom_test.cpp
+	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
+
 # pwrite_all_status_test: header-only io_utils.h contract; links libbwa for err_fatal.
 pwrite_all_status_test: $(BWA_LIB) $(HTS_LIB) test/pwrite_all_status_test.o
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/pwrite_all_status_test.o $(BWA_LIB) $(LIBS) -o $@
@@ -1246,6 +1337,13 @@ pwrite_all_status_test: $(BWA_LIB) $(HTS_LIB) test/pwrite_all_status_test.o
 # header comment in the source.
 bns_zero_calloc_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/bns_zero_calloc_test.o
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/bns_zero_calloc_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
+
+# Interpose calloc to catch allocation attempts before meth metadata validation.
+meth_restore_order_test: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) test/meth_restore_order_test.o
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(LDFLAGS) test/meth_restore_order_test.o $(BWA_LIB) $(LIBSAIS_OBJS) $(LIBS) -o $@
+
+test/meth_restore_order_test.o: test/meth_restore_order_test.cpp
+	$(CXX) -c $(CXXFLAGS) $(CALLOC_INTERPOSE_CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
 
 # Compile+link smoke test for the fmi_seed_api.h facade: proves the header's
 # extern "C" section and every declared symbol actually resolve against
@@ -1295,9 +1393,11 @@ rescue_band_harness: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) $(if $(filter 1,$(USE
 test/rescue_band_harness.o: test/rescue_band_harness.cpp $(FLAGS_STAMP)
 	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
 
-# Kernel-level differential of the NEON banded rescue kernels (rb_dp_wave2 vs rb_dp_core<true>,
-# every row maximum, gmax and te). It #includes src/rescue_band.cpp to reach the static kernels;
-# libbwa.a supplies everything else. On x86 it builds to a SKIP.
+# Kernel-level differential of the banded rescue kernels (rb_dp_wave2 vs rb_dp_core<true>, every
+# row maximum, gmax, te and query end): the NEON kernels on aarch64 and the AVX2 kernels on x86
+# with an avx2 or avx512bw floor. It #includes src/rescue_band.cpp to reach the static kernels;
+# libbwa.a supplies everything else. It builds to a SKIP only on an x86 floor without the AVX2
+# band kernel.
 .PHONY: rescue-band-kernel-eq
 rescue-band-kernel-eq: rescue_band_kernel_eq
 rescue_band_kernel_eq: $(BWA_LIB) $(HTS_LIB) $(LIBSAIS_OBJS) $(if $(filter 1,$(USE_MIMALLOC)),$(MIMALLOC_LIB)) test/rescue_band_kernel_eq.o
@@ -1374,13 +1474,15 @@ stage_prof_test: src/stage_prof.cpp src/stage_prof.h test/stage_prof_test.cpp te
 	$(CXX) -O2 -std=gnu++14 -DSTAGE_PROF=1 -Isrc src/stage_prof.cpp test/stage_prof_test.cpp -lpthread -lm -o $@
 
 # Standalone fast_reader correctness self-test (plain/gzip/multi-member/BGZF
-# round-trips). Links only zlib + libdeflate, so it needs no bwa-mem3 build.
+# round-trips, and the parallel BGZF decode against the serial one). Links only
+# zlib, libdeflate and pthreads, so it needs no bwa-mem3 build.
 # Include / link flags shared by the standalone fast_reader test binaries.
 # zlib-ng resolution matches the main build: vendored static archive by default
 # (ext/zlib-ng build dir for the generated headers, libz-ng.a for the symbols),
 # host package as the opt-out fallback.
 FAST_READER_TEST_INC = -Isrc
-FAST_READER_TEST_LIB =
+# -pthread: fast_reader.c runs the parallel BGZF decode workers.
+FAST_READER_TEST_LIB = -pthread
 ifeq ($(ZLIBNG_USE_VENDORED),1)
     FAST_READER_TEST_INC += -I$(ZLIBNG_SRC) -I$(ZLIBNG_BUILD)
     FAST_READER_TEST_ZLIBNG = $(ZLIBNG_LIB)
@@ -1396,14 +1498,16 @@ ifeq ($(UNAME_S),Darwin)
         FAST_READER_TEST_LIB += -L$(ZLIBNG_PREFIX)/lib
     endif
 endif
-fast_reader_selftest: src/fast_reader.c test/fast_reader_selftest.c test/gz_test_util.h test/framework/temp_path.h $(FAST_READER_TEST_DEP)
-	$(CC) -O2 -Wall -Wextra $(FAST_READER_TEST_INC) test/fast_reader_selftest.c src/fast_reader.c $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
+# Keep the standalone default -O2; coverage flags apply to both compilation and
+# linking in this single driver invocation. The stamp rebuilds on mode changes.
+fast_reader_selftest: src/fast_reader.c src/fast_reader.h src/stage_prof.h test/fast_reader_selftest.c test/gz_test_util.h test/framework/temp_path.h $(FAST_READER_TEST_DEP) $(FLAGS_STAMP)
+	$(CC) -O2 -Wall -Wextra $(if $(COVERAGE),$(COVERAGE_FLAGS)) -DFR_TEST_SCAN_COUNTS $(FAST_READER_TEST_INC) test/fast_reader_selftest.c src/fast_reader.c $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
 
 # Differential test: fr_fastq vs kseq, byte-identical record parsing. Links only
 # zlib + zlib-ng + libdeflate (kseq.h is header-only), so it needs no bwa-mem3 build.
 # Built with $(SRC_CFLAGS), the flags the aligner's reader TUs get, so it checks
 # the parser at the shipped optimization level and ISA flags.
-fr_fastq_diff_test: src/fr_fastq.c src/fast_reader.c test/fr_fastq_diff_test.c test/framework/temp_path.h $(FAST_READER_TEST_DEP) $(FLAGS_STAMP)
+fr_fastq_diff_test: src/fr_fastq.c src/fr_fastq.h src/fast_reader.c src/fast_reader.h src/stage_prof.h src/kseq.h test/fr_fastq_diff_test.c test/framework/temp_path.h $(FAST_READER_TEST_DEP) $(FLAGS_STAMP)
 	$(CC) $(CFLAGS) $(SRC_CFLAGS) $(CPPFLAGS) -Wall -Wextra $(FAST_READER_TEST_INC) test/fr_fastq_diff_test.c src/fr_fastq.c src/fast_reader.c $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
 
 # Read+parse microbenchmark: kseq vs fr_fastq on a real FASTQ (no index/align).
@@ -1411,27 +1515,42 @@ fr_fastq_diff_test: src/fr_fastq.c src/fast_reader.c test/fr_fastq_diff_test.c t
 fr_fastq_bench: src/fr_fastq.c src/fast_reader.c test/fr_fastq_bench.c $(FAST_READER_TEST_DEP)
 	$(CC) -O2 -Wall -Wextra $(FAST_READER_TEST_INC) test/fr_fastq_bench.c src/fr_fastq.c src/fast_reader.c $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
 
+# The three bseq_read_* tests below compile their test and the reader TUs in
+# one step, where $(DEPFLAGS) -MF would keep only the last TU's dependencies.
+# Each recipe instead writes test/<target>.d first, with one -MM pass over all
+# of its sources (the `-include test/*.d` below picks it up, `clean` removes
+# it), so a change to any header they include, directly or not, rebuilds them.
+# A binary with no .d (built before this rule) is rebuilt once: BSEQ_TEST_NO_D
+# adds FORCE while test/<target>.d is missing. `clean` removes the binaries
+# with their .d.
+BSEQ_TEST_SRCS = src/fr_fastq.c src/fast_reader.c src/fast_reader_bseq.c
+BSEQ_TEST_DEPS = $(CC) -MM -MP -MT $@ $(FAST_READER_TEST_INC) test/$@.c $(BSEQ_TEST_SRCS) > test/$@.d
+BSEQ_TEST_NO_D = $(if $(wildcard test/$(1).d),,FORCE)
+
 # Regression: bseq_read_fast must not overrun its buffer in paired-end mode when
 # the initial capacity estimate is odd (a paired iteration writes two records
 # but capacity is checked once). Always built with ASan so the overflowing write
 # aborts on regression; links only the reader TUs (no bwa-mem3 build), like
 # fr_fastq_diff_test. Built and run per-row by the CI matrix (ci.yml).
-bseq_read_pe_oob_test: src/fr_fastq.c src/fast_reader.c src/fast_reader_bseq.c test/bseq_read_pe_oob_test.c test/framework/temp_path.h $(FAST_READER_TEST_DEP)
-	$(CC) -O1 -g -fsanitize=address -fno-omit-frame-pointer -Isrc -Wall -Wextra $(FAST_READER_TEST_INC) test/bseq_read_pe_oob_test.c src/fr_fastq.c src/fast_reader.c src/fast_reader_bseq.c $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
+bseq_read_pe_oob_test: $(BSEQ_TEST_SRCS) $(call BSEQ_TEST_NO_D,bseq_read_pe_oob_test) test/bseq_read_pe_oob_test.c test/framework/temp_path.h $(FAST_READER_TEST_DEP)
+	$(BSEQ_TEST_DEPS)
+	$(CC) -O1 -g -fsanitize=address -fno-omit-frame-pointer -Isrc -Wall -Wextra $(FAST_READER_TEST_INC) test/bseq_read_pe_oob_test.c $(BSEQ_TEST_SRCS) $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
 
 # Coverage for bseq_read_fast's copy_comment/-C gate (bseq1_t.comment set only
 # when the caller asked AND the record had a comment), across SE/PE. The parser
 # is covered by fr_fastq_diff_test; this drives the adapter. Reader TUs only.
-bseq_read_comment_copy_test: src/fr_fastq.c src/fast_reader.c src/fast_reader_bseq.c test/bseq_read_comment_copy_test.c test/framework/temp_path.h $(FAST_READER_TEST_DEP)
-	$(CC) -O2 -Isrc -Wall -Wextra $(FAST_READER_TEST_INC) test/bseq_read_comment_copy_test.c src/fr_fastq.c src/fast_reader.c src/fast_reader_bseq.c $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
+bseq_read_comment_copy_test: $(BSEQ_TEST_SRCS) $(call BSEQ_TEST_NO_D,bseq_read_comment_copy_test) test/bseq_read_comment_copy_test.c test/framework/temp_path.h $(FAST_READER_TEST_DEP)
+	$(BSEQ_TEST_DEPS)
+	$(CC) -O2 -Isrc -Wall -Wextra $(FAST_READER_TEST_INC) test/bseq_read_comment_copy_test.c $(BSEQ_TEST_SRCS) $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
 
 # Regression: bseq_read_fast must abort (err_fatal), not swallow a truncated
 # gzip member as clean EOF. Drives the full fast_reader -> fr_fastq ->
 # bseq_read_fast chain over a mid-member-truncated .fq.gz; the forked child must
 # die by SIGABRT rather than reach a clean n==0 EOF. Reader TUs only (no
 # bwa-mem3 build), like bseq_read_comment_copy_test. Built and run in ci.yml.
-bseq_read_truncated_gzip_test: src/fr_fastq.c src/fast_reader.c src/fast_reader_bseq.c test/bseq_read_truncated_gzip_test.c test/gz_test_util.h test/framework/temp_path.h $(FAST_READER_TEST_DEP)
-	$(CC) -O2 -Isrc -Wall -Wextra $(FAST_READER_TEST_INC) test/bseq_read_truncated_gzip_test.c src/fr_fastq.c src/fast_reader.c src/fast_reader_bseq.c $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
+bseq_read_truncated_gzip_test: $(BSEQ_TEST_SRCS) $(call BSEQ_TEST_NO_D,bseq_read_truncated_gzip_test) test/bseq_read_truncated_gzip_test.c test/gz_test_util.h test/framework/temp_path.h $(FAST_READER_TEST_DEP)
+	$(BSEQ_TEST_DEPS)
+	$(CC) -O2 -Isrc -Wall -Wextra $(FAST_READER_TEST_INC) test/bseq_read_truncated_gzip_test.c $(BSEQ_TEST_SRCS) $(FAST_READER_TEST_LIB) -lz $(FAST_READER_TEST_ZLIBNG) -ldeflate -o $@
 # kvec_alloc_fail_test -- forces the backing realloc to fail and asserts kvec.h's
 # growth macros abort loudly (SIGABRT + an out-of-memory diagnostic) instead of
 # leaking the old buffer and writing through the NULL that realloc returns.
@@ -1451,6 +1570,15 @@ kvec_alloc_fail_test: test/kvec_alloc_fail_test.c src/kvec.h
 # accessors the test never calls.
 klib_alloc_fail_test: test/klib_alloc_fail_test.c src/kbtree.h src/kseq.h src/ksort.h
 	$(CC) -O2 -Wall -Wextra -Wno-unused-function -Isrc test/klib_alloc_fail_test.c -o $@
+# mimalloc_free_before_init_test -- issue #781; see the test's header. It has a
+# body only on Linux with USE_MIMALLOC=1 (the static override and ELF's
+# .preinit_array); any other build compiles a stub that prints SKIP, so it is
+# safe to build and run everywhere. $(FLAGS_STAMP) is a prerequisite because
+# USE_MIMALLOC selects the body: it changes CPPFLAGS (-DUSE_MIMALLOC=1), so
+# switching it rewrites the stamp and rebuilds this test, instead of keeping a
+# stub under USE_MIMALLOC=1 or the real test under USE_MIMALLOC=0.
+mimalloc_free_before_init_test: test/mimalloc_free_before_init_test.c $(FLAGS_STAMP) $(if $(filter 1,$(USE_MIMALLOC)),$(MIMALLOC_LIB))
+	$(CC) -O2 -Wall -Wextra $(if $(filter 1,$(USE_MIMALLOC)),-DUSE_MIMALLOC=1 -I$(MIMALLOC_SRC)/include) test/mimalloc_free_before_init_test.c $(MIMALLOC_LDFLAGS) -lpthread -o $@
 
 test/shm_pack_round_trip_test.o: test/shm_pack_round_trip_test.cpp
 
@@ -1468,18 +1596,29 @@ test/shm_pack_round_trip_test.o: test/shm_pack_round_trip_test.cpp
 # Note: depends on `bwa-mem3` so version_banner.sh has a binary to grep —
 # previously `test:` only built the test harness binaries, not the main
 # executable.
-test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib_alloc_fail_test bwa-mem3
-	./test/bwa_mem3_tests_unit
-	./test/bwa_mem3_tests_integration
+test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib_alloc_fail_test mimalloc_free_before_init_test bwa-mem3
+	env -u BWA3_COMPACT_OCC ./test/bwa_mem3_tests_unit
+	env -u BWA3_COMPACT_OCC ./test/bwa_mem3_tests_integration
+	BWA3_COMPACT_OCC=1 ./test/bwa_mem3_tests_unit
+	BWA3_COMPACT_OCC=1 ./test/bwa_mem3_tests_integration
+	BWA3_BSW_EXACT_STOP=1 bash test/run_unit_shards.sh ./test/bwa_mem3_tests_integration -tc='exact lane stop*'
+	BWA3_BSW_EXACT_STOP=0 bash test/run_unit_shards.sh ./test/bwa_mem3_tests_integration -tc='exact lane stop*'
 	MEM_SYNTH_REF=./test/mem_synth_ref ./test/regression/mem_synth_ref_check.sh
-	for t in $(STANDALONE_TESTS_IN_TEST_TARGET); do echo "./$$t"; ./$$t || exit 1; done
+	for t in $(STANDALONE_TESTS_IN_TEST_TARGET); do echo "./$$t"; env -u BWA3_COMPACT_OCC ./$$t || exit 1; done
 	./kvec_alloc_fail_test
 	./klib_alloc_fail_test
+	./mimalloc_free_before_init_test
 	BWA_MEM3=./bwa-mem3 ./test/regression/version_banner.sh
 	BWA_MEM3="$(CURDIR)/bwa-mem3" ./test/regression/meth_index_output.sh
+	BWA_MEM3="$(CURDIR)/bwa-mem3" ./test/regression/index_budget_preflight.sh
+	BWA_MEM3="$(CURDIR)/bwa-mem3" ./test/regression/index_overwrite.sh
+	BWA_MEM3="$(CURDIR)/bwa-mem3" ./test/regression/index_set_consistency.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/meth_rescue_batched_identical.sh
+	BWA_MEM3=./bwa-mem3 ./test/regression/meth_s1_text_identity.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/repeat_chain_extension_window.sh
+	BWA_MEM3=./bwa-mem3 ./test/regression/seed_scratch_mixed_blocks.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/thp_check_smoke.sh
+	BWA_MEM3=./bwa-mem3 FIXTURES=./test/fixtures ./test/regression/bam_writer_fault_injection.sh
 	./test/help_prescan_test.sh --list-only
 	./test/regression/mem_cli_selftest.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/mem_cli_basics.sh
@@ -1487,13 +1626,29 @@ test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib
 	BWA_MEM3=./bwa-mem3 ./test/regression/mem_seed_cli.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/mem_extend_cli.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/mem_pair_cli.sh
+	BWA_MEM3=./bwa-mem3 ./test/regression/verbose_debug_whole_lines.sh
+	d="$$(mktemp -d)" && { BWA_MEM3="$(CURDIR)/bwa-mem3" COMPACT_OCC_SYN_FA="$(CURDIR)/test/fixtures/synthetic_1mb.fa" \
+		COMPACT_OCC_PHIX_FA="$(CURDIR)/test/fixtures/phix.fa" \
+		COMPACT_OCC_WORK_DIR="$$d" ./test/regression/compact_occ_byte_identity.sh; s=$$?; rm -rf "$$d"; exit $$s; }
+	d="$$(mktemp -d)" && { BWA_MEM3="$(CURDIR)/bwa-mem3" LOW_MEMORY_SYN_FA="$(CURDIR)/test/fixtures/synthetic_1mb.fa" \
+		LOW_MEMORY_PHIX_FA="$(CURDIR)/test/fixtures/phix.fa" \
+		LOW_MEMORY_WORK_DIR="$$d" ./test/regression/low_memory_byte_identity.sh; s=$$?; rm -rf "$$d"; exit $$s; }
+	d="$$(mktemp -d)" && { BWA_MEM3="$(CURDIR)/bwa-mem3" XBATCH_SYN_FA="$(CURDIR)/test/fixtures/synthetic_1mb.fa" \
+		XBATCH_WORK_DIR="$$d" ./test/regression/xbatch_identity.sh; s=$$?; rm -rf "$$d"; exit $$s; }
+	BWA_MEM3=./bwa-mem3 ./test/regression/rescue_gar_capacity.sh
+	BWA_MEM3=./bwa-mem3 ./test/regression/rescue_long_window.sh
+	BWA_MEM3=./bwa-mem3 ./test/regression/rescue_i16_saturation.sh
+	BWA_MEM3=./bwa-mem3 ./test/regression/rescue_gap_costs.sh
 	./test/regression/ndebug_gate_lint_selftest.sh
 	./test/regression/ndebug_gate_lint.sh
+	./test/regression/simd_aligned_load_lint_selftest.sh
+	./test/regression/simd_aligned_load_lint.sh
 	./test/regression/calloc_interpose_flag_lint_selftest.sh
 	./test/regression/calloc_interpose_flag_lint.sh
 	./test/regression/debug_macro_flag_lint_selftest.sh
 	./test/regression/debug_macro_flag_lint.sh
 	./test/regression/time_command_selftest.sh
+	bash ./test/run_unit_tests_selftest.sh
 	./test/regression/shell_lint_selftest.sh
 	./test/regression/shell_lint.sh
 	./test/regression/regression_coverage_lint_selftest.sh
@@ -1579,7 +1734,19 @@ test/shm_lock_destroy_test.o: test/shm_lock_destroy_test.cpp
 test/shm_stage_test.o: test/shm_stage_test.cpp
 	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
 
+test/shm_seed_jump_test.o: test/shm_seed_jump_test.cpp
+	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
+
+test/shm_span_alloc_test.o: test/shm_span_alloc_test.cpp
+	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
+
+test/shm_fallback_layout_test.o: test/shm_fallback_layout_test.cpp
+	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
+
 test/shm_thp_advise_test.o: test/shm_thp_advise_test.cpp
+	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
+
+test/index_load_timing_test.o: test/index_load_timing_test.cpp
 	$(CXX) -c $(CXXFLAGS) $(CPPFLAGS) $(INCLUDES) $(DEPFLAGS) $< -o $@
 
 test/kt_for_pool_test.o: test/kt_for_pool_test.cpp
@@ -1712,15 +1879,34 @@ $(LIBSAIS_DIR)/src/%.o: $(LIBSAIS_DIR)/src/%.c
 	fi
 	$(CC) -c $(CPPFLAGS) $(CFLAGS) $(LTO_CFLAGS) $(ASAN_FLAGS) $(LIBSAIS_CFLAGS) $(LIBSAIS_OPENMP_CFLAGS) $(DEPFLAGS) $< -o $@
 
-# Build mimalloc via its own CMake system. Shells out to cmake once and
-# caches the build tree under ext/mimalloc/build. This rule always builds
-# when invoked; USE_MIMALLOC=0 consumers simply don't depend on it.
-$(MIMALLOC_LIB):
+# Records which mimalloc source the cached build tree was made from: the
+# checked-out submodule commit (or, with no git metadata, e.g. a source tarball,
+# the MI_MALLOC_VERSION line of its header) plus the CMake flags. Rewritten only
+# when that changes, the same write-only-if-changed trick as $(FLAGS_STAMP), so
+# bumping the submodule (`git submodule update`) rebuilds the library instead of
+# relinking the old one. With the submodule not checked out it writes nothing,
+# and the rule below prints the submodule hint.
+MIMALLOC_STAMP = $(MIMALLOC_BUILD)/.bwa-mem3-source
+$(MIMALLOC_STAMP): FORCE
+	@if [ -f $(MIMALLOC_SRC)/CMakeLists.txt ]; then \
+		mkdir -p $(MIMALLOC_BUILD); \
+		if [ -e $(MIMALLOC_SRC)/.git ]; then src=$$(git -C $(MIMALLOC_SRC) rev-parse HEAD); \
+		else src=$$(grep '^#define MI_MALLOC_VERSION ' $(MIMALLOC_SRC)/include/mimalloc.h); fi; \
+		printf '%s\n' "$$src" '$(strip $(MIMALLOC_CMAKE_FLAGS))' > $@.tmp; \
+		if ! cmp -s $@.tmp $@ 2>/dev/null; then mv $@.tmp $@; else rm -f $@.tmp; fi; \
+	fi
+
+# Build mimalloc via its own CMake system and cache the build tree under
+# ext/mimalloc/build. Runs when the library is missing or $(MIMALLOC_STAMP)
+# changed; it then starts from an empty build tree (keeping only the stamp), so
+# a CMake cache from another mimalloc version is never reused. USE_MIMALLOC=0
+# consumers simply don't depend on it.
+$(MIMALLOC_LIB): $(MIMALLOC_STAMP)
 	@if [ ! -f $(MIMALLOC_SRC)/CMakeLists.txt ]; then \
 		echo "ERROR: $(MIMALLOC_SRC) is empty. Run: git submodule update --init --recursive"; \
 		exit 1; \
 	fi
-	mkdir -p $(MIMALLOC_BUILD)
+	find $(MIMALLOC_BUILD) -mindepth 1 -maxdepth 1 ! -name $(notdir $(MIMALLOC_STAMP)) -exec rm -rf {} +
 	cd $(MIMALLOC_BUILD) && cmake $(MIMALLOC_CMAKE_FLAGS) .. && $(MAKE)
 
 # Build zlib-ng via its own CMake system, mirroring the mimalloc rule above.
@@ -1737,7 +1923,8 @@ $(ZLIBNG_LIB):
 	cd $(ZLIBNG_BUILD) && cmake $(ZLIBNG_CMAKE_FLAGS) .. && $(MAKE)
 
 clean: pgo-clean profile-clean lto-clean
-	rm -fr src/*.o src/*.d src/version.h test/*.o test/*.d $(FLAGS_STAMP) $(BWA_LIB) $(EXE) $(STANDALONE_TESTS) kvec_alloc_fail_test klib_alloc_fail_test rescue_band_harness rescue_band_kernel_eq rescue_prune_eq bwa-mem3.arm64
+	rm -fr src/*.o src/*.d src/version.h test/*.o test/*.d $(FLAGS_STAMP) $(BWA_LIB) $(EXE) $(STANDALONE_TESTS) kvec_alloc_fail_test klib_alloc_fail_test mimalloc_free_before_init_test rescue_band_harness rescue_band_kernel_eq rescue_prune_eq bwa-mem3.arm64 \
+	    bseq_read_pe_oob_test bseq_read_comment_copy_test bseq_read_truncated_gzip_test
 	rm -f $(LIBSAIS_OBJS) $(LIBSAIS_OBJS:.o=.d)
 	rm -f src/*.gcno src/*.gcda
 	$(MAKE) -C test clean
@@ -1765,7 +1952,7 @@ clean: pgo-clean profile-clean lto-clean
 #   - the `SIMD floor:` / `SIMD runtime:` lines (vary by build arch and host
 #     CPU: avx2/avx512bw on x86, neon on arm64).
 # Any future host-dependent line must be added here too.
-DOCS_CLI_SUBCMDS := index mem shm re-sa version
+DOCS_CLI_SUBCMDS := index mem shm re-sa tsa16 version
 
 docs:
 	cd docs && mdbook build

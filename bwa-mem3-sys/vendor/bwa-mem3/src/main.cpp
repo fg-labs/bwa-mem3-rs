@@ -37,13 +37,8 @@ Contacts: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@
 #ifdef USE_MIMALLOC
 #include <stdlib.h>  /* strtol: MIMALLOC_PURGE_DELAY check */
 #include <string.h>  /* strlen */
-#include <strings.h> /* strncasecmp */
 #include <mimalloc.h>
-#if defined(__APPLE__)
-#include <crt_externs.h> /* _NSGetEnviron */
-#else
-extern "C" char **environ;
-#endif
+#include "mimalloc_env.h" /* mimalloc_env_entry */
 #endif
 
 
@@ -60,6 +55,7 @@ int usage()
     fprintf(stderr, "  mem           alignment (add --meth for bisulfite-seq: inline c2t + BAM output)\n");
     fprintf(stderr, "  shm           load/list/drop the index in POSIX shared memory\n");
     fprintf(stderr, "  re-sa         resample an existing index's on-disk SA table to a new rate\n");
+    fprintf(stderr, "  tsa16         build an index's text-sampled SA (for mem --low-memory)\n");
     fprintf(stderr, "  version       print version number\n");
     fprintf(stderr, "Run `bwa-mem3 <command> --help` for command-specific options.\n");
     return 1;
@@ -108,25 +104,6 @@ static void append_pg_cl_arg(kstring_t *pg, const char *arg)
 }
 
 #ifdef USE_MIMALLOC
-// The environment entry ("NAME=value") that mimalloc reads for option NAME, or
-// NULL when there is none. On POSIX mimalloc scans `environ` itself rather than
-// calling getenv(): it matches the name case-insensitively and takes the first
-// matching entry, so `mimalloc_purge_delay=1s` is read (and rejected) just like
-// the upper-case spelling. getenv() would miss it, so mirror the scan here.
-static const char *mimalloc_env_entry(const char *name)
-{
-#if defined(__APPLE__)
-    char **env = *_NSGetEnviron();
-#else
-    char **env = environ;
-#endif
-    const size_t len = strlen(name);
-    for (; env != NULL && *env != NULL; env++) {
-        if (strncasecmp(*env, name, len) == 0 && (*env)[len] == '=') return *env;
-    }
-    return NULL;
-}
-
 // Turn off mimalloc's page purging for `mem`, unless the user chose a purge
 // delay themselves.
 //
@@ -194,21 +171,24 @@ static void mem_set_mimalloc_defaults(int mimalloc_active)
             delay);
 }
 
-// Whether mimalloc is actually intercepting the standard allocator, not merely
-// linked. mi_version() resolves as long as libmimalloc is on the link line, so
-// linkage alone is a false-positive signal: a build that links a libmimalloc
-// which exports only the mi_* API (e.g. some distro/conda libmimalloc.so built
-// without the malloc override) still sends every real malloc/free to the
-// system allocator. Probe by allocating through the standard malloc and asking
-// mimalloc whether the pointer lives in one of its heap regions -- true only
-// when malloc was routed to mimalloc.
-static int mimalloc_overrides_malloc(void)
+// mimalloc_overrides_malloc (whether mimalloc intercepts malloc, not merely is
+// linked) is in mimalloc_env.h.
+
+// fastmap.cpp's per-batch purge (mem_batch_purge_setup / mem_batch_purge) calls these through
+// bwa3_mi_batch_purge_arm / _collect, so libbwa.a holds no mimalloc reference. Arm: make frees
+// mark their ranges for purging with a delay that never expires, unless an explicit
+// MIMALLOC_PURGE_DELAY or MIMALLOC_RESET_DELAY (any case) is set or mimalloc already purges;
+// returns NULL when armed, else why not.
+static const char *mem_mi_batch_purge_arm(void)
 {
-    void *probe = malloc(64);
-    int active = (probe != NULL) && mi_is_in_heap_region(probe);
-    free(probe);
-    return active;
+    if (mimalloc_env_entry("MIMALLOC_PURGE_DELAY") || mimalloc_env_entry("MIMALLOC_RESET_DELAY"))
+        return "an explicit MIMALLOC_PURGE_DELAY / MIMALLOC_RESET_DELAY wins";
+    if (mi_option_get(mi_option_purge_delay) >= 0) return "mimalloc already purges freed pages";
+    mi_option_set(mi_option_purge_delay, 1000L * 3600 * 24 * 365);  /* mark, never expire */
+    return NULL;
 }
+
+static void mem_mi_batch_purge_collect(void) { mi_collect(true); }
 #endif
 
 int main(int argc, char* argv[])
@@ -284,9 +264,10 @@ int main(int argc, char* argv[])
         // with `=`, so a following --help token is not consumed as their value.
         static const char *const MEM_LONG_OPTS_WITH_ARG[] = {
             "--min-ext-len", "--max-extend-chains", "--dedup", "--dedup-reads",
-            "--chunk-cap", "--cohort-slices", "--rescue-band",
+            "--chunk-cap", "--cohort-slices", "--rescue-band", "--max-rescue-window",
             "--cohort-ramp-ratio", "--cohort-ramp-first", "--meth-scoring",
-            "--meth-tags", "--meth-context", "--set-as-failed", "--supp-rep-hard-cap",
+            "--meth-tags", "--meth-context", "--meth-mapq", "--meth-mapq-max-len",
+            "--set-as-failed", "--supp-rep-hard-cap",
             "--seed-order", "--compat", "--md", "--tie-break", "--bam-threads",
             "--ks-dedup", "--extend-tie-frac", "--extend-tie-floor",
             "--alt-project", "--alt-project-min-gap", "--alt-project-exclude-bed",
@@ -334,7 +315,12 @@ int main(int argc, char* argv[])
         fprintf(stderr, "-----------------------------\n");
 #ifdef USE_MIMALLOC
         // Before main_mem, so the index load and every batch run under it.
-        mem_set_mimalloc_defaults(mimalloc_overrides_malloc());
+        const int mimalloc_active = mimalloc_overrides_malloc();
+        mem_set_mimalloc_defaults(mimalloc_active);
+        if (mimalloc_active) {   // the batch purge's hooks (fastmap.cpp); left NULL otherwise
+            bwa3_mi_batch_purge_arm = mem_mi_batch_purge_arm;
+            bwa3_mi_batch_purge_collect = mem_mi_batch_purge_collect;
+        }
 #endif
 
         // The "SA compression enabled" banner used to print here, but that's
@@ -429,6 +415,8 @@ int main(int argc, char* argv[])
     {
         return main_shm(argc - 1, argv + 1);
     }
+    else if (strcmp(argv[1], "tsa16") == 0)
+        return main_tsa16(argc - 1, argv + 1);
     else if (strcmp(argv[1], "re-sa") == 0)
     {
         return main_resa(argc - 1, argv + 1);

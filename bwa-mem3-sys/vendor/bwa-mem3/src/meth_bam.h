@@ -16,7 +16,9 @@ struct bam1_t;
 /* Native BAM emission for `bwa-mem3 mem --meth`. D3 (PR-5): alignments
  * already carry ORIGINAL chrom names/coords (PR-3 seed→original remap), so
  * the @SQ header and per-record RNAME/POS come straight from the original
- * (un-converted) bns — no f/r→chrom consolidation. Converts mem_aln_t
+ * (un-converted) bns — no f/r→chrom consolidation. Primary-only output drops
+ * ALT SQ and maps original RIDs to compact TIDs only at serialization.
+ * Converts mem_aln_t
  * records to bam1_t with the Bismark methylation tags (XR/XG/XM) and
  * chimera QC. */
 
@@ -57,7 +59,9 @@ extern const uint8_t *g_meth_orig_pac;
  * stale/foreign sidecar and is skipped), and its @CO/@PG/@RG records are
  * forwarded after @SQ, except an @RG/@PG whose ID `hdr_line` also declares
  * (the user's replaces it); its @HD and @SQ lines are dropped. Returns NULL on
- * failure. */
+ * failure, with errno set. In primary-only mode, generated ALT SQ and user ALT SQ are omitted;
+ * sidecar SQ remain identity enrichment only, never an authoritative dictionary.
+ * Other user SQ conflicts retain the native methylation error behavior. */
 meth_bam_writer_t *meth_bam_writer_open(const char *path_or_dash,
                                         const bntseq_t *bns,
                                         const char *bwa_pg,
@@ -68,8 +72,36 @@ meth_bam_writer_t *meth_bam_writer_open(const char *path_or_dash,
                                         int compression_level,
                                         int n_bgzf_threads);
 
-/* Write one bam1_t. Returns 0 on success, -1 on error. */
+/* Resize the output buffer of a SAM text writer to `bytes` (0, or an output that is a
+ * terminal, keeps htslib's own). Only the size of each write(2) changes, never the bytes
+ * written. A no-op for a BAM container. */
+void meth_bam_writer_set_text_buffer(meth_bam_writer_t *w, long bytes);
+
+/* Write one bam1_t carrying ORIGINAL-reference RIDs. Maps tid and mtid once,
+ * in place, immediately before serialization (after all original-reference
+ * tags). Invalid/omitted RIDs fail without modification. Do not re-submit a
+ * mapped record. Returns 0 on success, -1 on error. */
 int meth_bam_writer_write(meth_bam_writer_t *w, struct bam1_t *b);
+
+/* Non-zero when `w` serializes records as plain SAM text on the calling thread
+ * (no BGZF, no htslib thread pool). Only then is a record's output exactly
+ * sam_format1()'s text plus '\n', which meth_bam_format_group can produce ahead
+ * of the write step, on any thread. */
+int meth_bam_writer_preformat_ok(const meth_bam_writer_t *w);
+
+/* Turn one QNAME group's records into SAM text: the `n` reads s[0..n-1] (a
+ * pair, or one read) as the write step groups them. Applies
+ * meth_bam_group_propagate_qcfail across the group's records, frees the
+ * bam1_t, and sets s[0].sam (and l_sam) to the whole group's text, byte for
+ * byte what meth_bam_writer_write would print for its records in order; the
+ * other reads keep sam NULL, as does a group with no records. Reads only `w`'s header, so distinct
+ * groups may be formatted concurrently. Requires meth_bam_writer_preformat_ok.
+ * Returns 0 on success, -1 on error. */
+int meth_bam_format_group(const meth_bam_writer_t *w, bseq1_t *s, int n);
+
+/* Write text produced by meth_bam_format_group, through the same htslib file
+ * as meth_bam_writer_write. Returns 0 on success, -1 on error. */
+int meth_bam_writer_write_text(meth_bam_writer_t *w, const char *text, size_t len);
 
 /* Close the writer, flushing the BGZF EOF marker when the container is BAM.
  * Frees internal hdr and htsFile. Returns 0 on success, -1 on error. */

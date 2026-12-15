@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <mutex>
 #include "lockstep_width_internal.h"
+#include "rescue_env.h"   /* bwa3_env_pin01_parse */
 #include "simd_dispatch.h"  /* bwa3_host_cpu_identity */
 
 /* ---- host-tuned default widths (policy and measurements: lockstep_width.h) - */
@@ -37,11 +38,12 @@ static int32_t bwa3_clamp_width(int32_t w, int32_t lo, int32_t hi) {
     return w < lo ? lo : (w > hi ? hi : w);
 }
 
-int32_t bwa3_smem_host_default_width(int is_amd, uint32_t family, uint32_t model) {
+int32_t bwa3_smem_host_default_width(int is_amd, int is_intel, uint32_t family, uint32_t model) {
     if (bwa3_cpu_is_amd_zen5(is_amd, family, model))
         return bwa3_clamp_width(BWA3_ZEN5_SMEM_LOCKSTEP_N,
                                 SMEM_LOCKSTEP_N, SMEM_LOCKSTEP_N_MAX);
-    return SMEM_LOCKSTEP_N;
+    if (is_intel) return SMEM_LOCKSTEP_N;
+    return bwa3_clamp_width(BWA3_HOST_SMEM_LOCKSTEP_N, SMEM_LOCKSTEP_N, SMEM_LOCKSTEP_N_MAX);
 }
 
 int32_t bwa3_bwtseed_host_default_width(int is_amd, uint32_t family, uint32_t model) {
@@ -98,7 +100,7 @@ const char *bwa3_lockstep_width_source_name(int src) {
     switch (src) {
     case BWA3_LOCKSTEP_WIDTH_SRC_ENV:   return "env pin";
     case BWA3_LOCKSTEP_WIDTH_SRC_PROBE: return "startup probe";
-    case BWA3_LOCKSTEP_WIDTH_SRC_HOST:  return "host default: AMD Zen 5";
+    case BWA3_LOCKSTEP_WIDTH_SRC_HOST:  return "host default";
     default:                            return "default";
     }
 }
@@ -108,7 +110,7 @@ const char *bwa3_lockstep_width_source_name(int src) {
 int32_t g_smem_lockstep_n = SMEM_LOCKSTEP_N;
 
 int32_t bwa3_lockstep_width_from_probe(int32_t raw_mlp) {
-    if (raw_mlp < SMEM_LOCKSTEP_N)     return SMEM_LOCKSTEP_N;      /* floor (also covers <=0) */
+    if (raw_mlp < SMEM_LOCKSTEP_PROBE_MIN) return SMEM_LOCKSTEP_PROBE_MIN;  /* floor (also covers <=0) */
     if (raw_mlp > SMEM_LOCKSTEP_N_MAX) return SMEM_LOCKSTEP_N_MAX;  /* ceiling */
     return raw_mlp;
 }
@@ -266,7 +268,8 @@ void bwa3_init_smem_lockstep_width(const void *base, int64_t n_blocks,
     int is_amd = 0;
     uint32_t family = 0, model = 0;
     bwa3_host_cpu_identity(&is_amd, &family, &model);
-    const int32_t host_width = bwa3_smem_host_default_width(is_amd, family, model);
+    const int32_t host_width = bwa3_smem_host_default_width(is_amd, bwa3_host_cpu_is_intel(),
+                                                            family, model);
     /* A valid pin is taken alone, so gated/CI runs pay no measurement cost and
      * stay deterministic; the probe runs only when the resolver asks for it. */
     bwa3_lockstep_width_res_t r = bwa3_resolve_smem_width(pinned, probe_on, host_width);
@@ -331,10 +334,7 @@ void bwa3_init_bwtseed_lockstep_width(void) {
 }
 
 int32_t bwa3_bwtseed_lockstep_parse_env(const char *env) {
-    if (env == NULL || env[0] == '\0') return -1;  /* unset/empty: the compiled default */
-    if (strcmp(env, "0") == 0) return 0;
-    if (strcmp(env, "1") == 0) return 1;
-    return -2;                                     /* invalid: report, then the default */
+    return bwa3_env_pin01_parse(env);   /* -1 unset/empty: the compiled default; -2 invalid: report */
 }
 
 void bwa3_init_bwtseed_lockstep(void) {
@@ -353,4 +353,67 @@ void bwa3_init_bwtseed_lockstep(void) {
                 "ERROR: BWA3_BWTSEED_LOCKSTEP=\"%s\" is not 0 or 1; ignoring it "
                 "(resolving as if unset).\n", env);
     g_bwtseed_lockstep = (pinned == 0 || pinned == 1) ? pinned : BWA3_BWTSEED_LOCKSTEP_DEFAULT;
+}
+
+/* ---- third-pass bwtseed walks: right-to-left start (see lockstep_width.h) -- */
+
+int32_t g_bwtseed_bwd_start = 0;
+static int s_bwtseed_bwd_start_pinned = 0;
+
+int32_t bwa3_bwtseed_bwd_start_parse_env(const char *env) {
+    return bwa3_env_pin01_parse(env);   /* -1 unset/empty: the host default; -2 invalid: report */
+}
+
+int32_t bwa3_meth_s1_text_parse_env(const char *env) {
+    return bwa3_env_pin01_parse(env);   /* -1 unset/empty: the default (on); -2 invalid: report */
+}
+
+int32_t bwa3_bwtseed_bwd_start_host_default(int is_apple, int is_intel, int is_amd,
+                                            int tier, int compact) {
+    /* macOS: on for Apple silicon (M5 Ultra, M3 Ultra), both layouts; off on
+     * an Intel Mac, which has not been measured. */
+    if (is_apple) return tier == BWAMEM3_TIER_NEON;
+    if (compact) return 1;                         /* won on every measured host */
+    if (is_intel) return 1;
+    if (tier == BWAMEM3_TIER_NEON) return 1;       /* aarch64 Linux (Graviton 4) */
+    /* AMD at AVX2 or AVX-512BW: Zen 3, Zen 4 / Zen 5 native or forced to AVX2.
+     * Explicit tiers, since NEON is not ordered against the x86 tiers. */
+    if (is_amd && (tier == BWAMEM3_TIER_AVX2 || tier == BWAMEM3_TIER_AVX512BW)) return 1;
+    return 0;  /* AMD below AVX2 (unmeasured; mem refuses an x86 tier below AVX2), any other CPU */
+}
+
+int bwa3_bwtseed_bwd_start_pinned(void) { return s_bwtseed_bwd_start_pinned; }
+
+int32_t bwa3_bwtseed_bwd_start_host_tier(void) {
+    bwamem3_simd_init();   /* idempotent; the tier includes a BWAMEM3_FORCE_TIER downgrade */
+#if defined(__aarch64__)
+    /* The arm64 rules (Apple silicon, arm64 Linux) are per CPU, not per kernel
+     * tier: a forced scalar tier (BWAMEM3_FORCE_TIER=scalar) does not change
+     * which CPU the walks run on, so it does not turn the start off. */
+    return BWAMEM3_TIER_NEON;
+#else
+    return bwamem3_simd_tier();
+#endif
+}
+
+void bwa3_init_bwtseed_bwd_start_for_host(int compact, int is_apple, int is_intel, int is_amd,
+                                          int tier) {
+    const char *env = getenv("BWA3_BWTSEED_BWD_START");
+    const int32_t pinned = bwa3_bwtseed_bwd_start_parse_env(env);
+    if (pinned == -2)
+        fprintf(stderr, "[W::bwa-mem3] ignoring BWA3_BWTSEED_BWD_START=%s (expected 0 or 1)\n",
+                env);
+    s_bwtseed_bwd_start_pinned = pinned == 0 || pinned == 1;
+    g_bwtseed_bwd_start = s_bwtseed_bwd_start_pinned
+        ? pinned
+        : bwa3_bwtseed_bwd_start_host_default(is_apple, is_intel, is_amd, tier, compact != 0);
+}
+
+void bwa3_init_bwtseed_bwd_start(int compact) {
+    int is_amd = 0;
+    uint32_t family = 0, model = 0;
+    bwa3_host_cpu_identity(&is_amd, &family, &model);
+    bwa3_init_bwtseed_bwd_start_for_host(compact, BWA3_BWD_START_HOST_IS_APPLE,
+                                         bwa3_host_cpu_is_intel(), is_amd,
+                                         bwa3_bwtseed_bwd_start_host_tier());
 }
