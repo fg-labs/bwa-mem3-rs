@@ -126,8 +126,16 @@ struct rb_scoring {
         return a == p.a && b == p.b && o_del == p.o_del && e_del == p.e_del && o_ins == p.o_ins && e_ins == p.e_ins;
     }
     /* What the kernels need: a scoring kswv's 8-bit kernels run exactly (kswv8_scoring_ok). Unlike
-     * rescue_prune_params::from, no lemma condition: band pass 1 runs at scorings pruning refuses. */
-    bool valid() const { return kswv8_scoring_ok(a, b, o_del, e_del, o_ins, e_ins); }
+     * rescue_prune_params::from, no lemma condition: band pass 1 runs at scorings pruning refuses.
+     * The x86 kernels compute in signed bytes (rescue_band_kernel_x86.h), so there each gap's open
+     * plus extend must also be a positive signed byte; a scoring past that runs kswv instead. */
+    bool valid() const
+    {
+#if defined(__x86_64__) || defined(__i386__)
+        if (o_del + e_del > 127 || o_ins + e_ins > 127) return false;
+#endif
+        return kswv8_scoring_ok(a, b, o_del, e_del, o_ins, e_ins);
+    }
     static rb_scoring from(const rescue_prune_params &p)
     {
         rb_scoring s;
@@ -143,6 +151,21 @@ struct rb_comp { int ub, i0, dlo, dhi, dmaxhit; };
 
 /* A band job in parent (hull-window) coordinates: rows [r0, r1], diagonals [dlo, dhi] (d = r - j). */
 struct rb_band { int32_t r0, r1, dlo, dhi, ub; };
+
+/* score2 of a banded pass-0 result whose second-best score was left to the caller (a lazy parent,
+ * RescueBandBatch::set_lazy): never a value kswv reports (-1 or a score >= minsc). te2 is -1.
+ * The caller computes it with ksw_align2's forward pass (mem_pe_lazy_s2_scalar,
+ * mem_pe_lazy_score2_one), which must give kswv's score, te, qe and score2. It does at every gap
+ * open, o_ins 0 included (test_ksw_open0_lazy_f.cpp), since its lazy-F loops stop on H as stored
+ * before the carried F raises it (#883); before that fix they could stop early at o_ins 0 and miss
+ * an insertion across a stripe boundary, so lazy score2 was kept off there (#868) until #887. */
+enum { RB_SCORE2_PENDING = -2 };
+
+/* The best ungapped local score of query q (len2) on diagonal d (target row j + d meets query
+ * column j) of target t (len1): Kadane over +a per match and -max(b, 1) per mismatch, an N on
+ * either side counting as a mismatch. Every such segment is an alignment scoring at least this under
+ * the {a, -b, N -1} table, so the result is a lower bound on the local alignment score S. */
+int rb_ungapped_diag_score(const uint8_t *t, int len1, const uint8_t *q, int len2, int d, int a, int b);
 
 /* Enumerate the components of a filter view at threshold tau within diagonal indices [xa, xb)
  * (shifted, x = d + off). Appends to out; returns false if more than cap would be produced.
@@ -177,18 +200,46 @@ static inline int32_t rb_group_key(bool exact_w, int w, int nrows)
     return (int32_t)(k << 16) | (nrows < 65535 ? nrows : 65535);
 }
 
+/* One-band routing (RescueBandBatch::set_single, rescue_band_single_on) exists on aarch64 only; on x86
+ * none of it is compiled, so x86 builds are unchanged by it. */
+#if defined(__aarch64__)
+#define RB_SINGLE 1
+#else
+#define RB_SINGLE 0
+#endif
+
 struct rescue_band_stats {
     uint64_t parents = 0, bands1 = 0, bands2 = 0, r2_band = 0, r2_kswv = 0, single = 0;
+    /* tight and lazy count a choice when plan() makes it, before the component scan, to_band and
+     * the cost model can still decline the parent: they are upper bounds on the parents banded with
+     * that choice, not exact counts (diagnostic only; output does not read them). */
     uint64_t cells_req = 0, cells_pad = 0, hull_cells = 0, groups = 0, planned_no = 0, comp_cap = 0, tight = 0;
     uint64_t p1_band = 0, p1_kswv = 0, p1_guard = 0;
     /* Pass 1's cells the kernel computed (as cells_pad for pass 0) and its lanes' widening: the sum
      * over lanes of the group's width minus the lane's own (rb_group_key). */
     uint64_t p1_cells_pad = 0, p1_wpad = 0;
+    uint64_t lazy = 0;   // parents whose T1 was raised to the ungapped floor (set_lazy), before any decline
+    uint64_t groups512 = 0;   // lane groups (either pass) run on the 64-lane AVX-512BW kernel
+#if RB_SINGLE
+    uint64_t single_dec = 0, single_full = 0;   // one-band parents: declined hulls, N-free FULL windows
+#endif
 };
 
 /* Per-batch banding state, one per tid (mem_cache::rescue_band). mem_matesw_batch_pre plans (plan +
  * commit per enqueued pair), mem_sam_pe_batch runs pass 0 for the banded parents, then reset(). Every buffer is
  * grow-only and reused across batches: nothing is allocated per job. */
+/* The widest band (in diagonals) whose query end the NEON qe scan (rb_qe_scan) can encode: the band
+ * index k is kept as k + 1 = chunk * 255 + off, chunk and off one byte each, so k <= 255 * 256 - 1. */
+enum : int { RB_QE_MAX_W = 255 * 256 };
+/* The tallest FULL window plan_full() runs as one band. The limit dates from when the NEON 8-bit kswv
+ * kernel kept a window's end row te and its score2 exclusion zone te -/+ val (val = ceil(score / qmax)
+ * <= 255) in int16_t, where a taller window could wrap them; one-band routing is measured and gated up
+ * to it. kswv now reads te as a row up to KSWV_MAX_LEN1 - 1 and keeps the zone in int, so a taller
+ * window that reaches plan_full runs kswv, which gives the band's result on it. A window kswv cannot
+ * hold, or a long one mem_matesw_batch_pre keeps off the kernels, never reaches the planner and runs
+ * the scalar ksw_align2. */
+enum : int { RB_FULL_MAX_ROWS = INT16_MAX - 255 + 1 };
+
 class RescueBandBatch {
 public:
     /* Plan the bands of a B2 hull [hb, he] of a full window of len1 rows against a query of len2.
@@ -199,10 +250,32 @@ public:
      * not check the width itself.
      * Returns true when banding is chosen (the cost model says it beats kswv on the hull);
      * commit() then binds it to the pair's regid. */
-    bool plan(const rescue_prune_view &v, const rescue_prune_params &p, int len1, int len2, int hb, int he);
-    /* The scoring of this batch's pass-0 and pass-1 band jobs (valid()); set before plan() /
-     * take_pass1() and kept across reset(). */
-    void set_scoring(const rb_scoring &sc) { sc_ = sc; }
+    bool plan(const rescue_prune_view &v, const rescue_prune_params &p, int len1, int len2, int hb, int he,
+              const uint8_t *t = nullptr, const uint8_t *q = nullptr);
+    /* Lazy score2 (set before plan(); kept across reset()): a parent whose ungapped floor -- the best
+     * ungapped score on the densest hit diagonal of its strongest component, a lower bound on S --
+     * exceeds minsc runs round 1 at that floor and is final there: every alignment scoring >= S lies
+     * in a component at the floor, so S / te / qe are exact, and score2 is reported as
+     * RB_SCORE2_PENDING for the caller to compute where it reads it. Needs plan()'s t (the full
+     * window) and q (the oriented mate) and the symmetric scoring (not --meth). */
+    void set_lazy(bool on) { lazy_ = on; }
+    /* One-band routing (rescue_band_single_on; set before plan() / plan_full(), kept across reset()):
+     * plan() then runs a hull it declines past its hard checks as one band of every hull cell, and
+     * plan_full() admits whole windows. Exact: one band of every row and live diagonal is the plain
+     * DP of those rows, final in round 1. */
+#if RB_SINGLE
+    void set_single(bool on) { single_ = on; }
+    /* One band covering the whole window t (len1 rows) against the oriented mate q (len2), for a job
+     * the filter left FULL; false (kswv) unless set_single is on, the scoring is the batch's and
+     * valid, neither sequence holds an N, the window is at most RB_FULL_MAX_ROWS rows tall and the band
+     * is at most RB_QE_MAX_W diagonals wide. commit() binds it like plan()'s. */
+    bool plan_full(const rescue_prune_params &p, int len1, int len2, const uint8_t *t, const uint8_t *q);
+#endif
+    /* The scoring of this batch's pass-0 and pass-1 band jobs; set before plan() / take_pass1()
+     * and kept across reset(). Pass 0 is planned for any scoring the filter admits, which on x86
+     * may still be past the kernels' signed gap bound (valid()): plan() and take_pass1() then
+     * decline every job, which runs kswv. */
+    void set_scoring(const rb_scoring &sc) { sc_ = sc; sc_ok_ = sc.valid(); }
     /* Bind the pending plan (or "not banded") to regid. Call for every enqueued pair. */
     void commit(int regid);
     bool banded(int regid) const
@@ -241,15 +314,20 @@ public:
      * BWA3_RESCUE_PRUNE_STATS=1). */
     const rescue_band_stats &stats() const { return stats_; }
 
+    RescueBandBatch() = default;
+    ~RescueBandBatch();
+    RescueBandBatch(const RescueBandBatch &) = delete;
+    RescueBandBatch &operator=(const RescueBandBatch &) = delete;
+
 private:
     rescue_band_stats stats_;
-    struct parent_rec { int32_t b0, nb, c0, nc, T1, minsc; };   // the batch's scoring is sc_
+    struct parent_rec { int32_t b0, nb, c0, nc, T1, minsc, lazy; };   // the batch's scoring is sc_
     struct job {
         const uint8_t *ref, *qry;
         int32_t len2, quanta, r0, nrows, dlo, w, parent, key, target;
     };
     struct pstate {
-        int32_t regid, L, S, te, qe, s2, te2, rbuf, rec, round;
+        int32_t regid, L, S, te, qe, s2, te2, rbuf, rec, round, lazy;
     };
     /* A queued pass-1 job: the prepared pair, its reversed row count and band [-imax, dmax]. */
     struct p1job {
@@ -260,6 +338,10 @@ private:
     struct lane_res { int32_t g, te, qe; };
     void run_jobs(bool pass1);
     void finish_parent(pstate &p);
+#if RB_SINGLE
+    void push_single(int H, int quanta, int minsc);
+    bool single_ = false;
+#endif
     std::vector<int32_t> regid2parent_;
     std::vector<parent_rec> recs_;
     std::vector<rb_band> bands_;
@@ -274,7 +356,16 @@ private:
     std::vector<p1job> p1_;
     std::vector<lane_res> p1res_;
     int pending_ = -1;
+    bool lazy_ = false;
     rb_scoring sc_;
+    bool sc_ok_ = true;   // sc_.valid(), cached by set_scoring
+    /* The 64-lane AVX-512BW kernel's scratch and group (x86; rescue_band_avx512.h), made on this
+     * batch's first 64-lane group. A member rather than a thread_local: run_jobs' AVX2 scratch is
+     * thread-local, but adding this one to the TLS block moved every thread-local the rescue filter
+     * reads (rescue_prune_window's cref / cq) and cost the pre-rescue stage 6 % on Zen 5. */
+#if defined(__x86_64__) || defined(__i386__)
+    struct rb512_state *s512_ = nullptr;
+#endif
 };
 
 /* Free a batch made by rescue_band_batch_new (NULL is a no-op). The aligner keeps one per tid in
@@ -282,10 +373,17 @@ private:
 RescueBandBatch *rescue_band_batch_new();
 void rescue_band_batch_free(RescueBandBatch *b);
 bool rescue_band_enabled();
+#if RB_SINGLE
+/* BWA3_RESCUE_BAND_SINGLE (default on): the NEON band kernel's one-band routing. */
+bool rescue_band_single_on();
+#endif
 /* The default of the pass-0 cost gate (BWA3_RESCUE_BAND_COST) when kswv runs at SIMD tier `tier`
- * (simd_dispatch.h): 0 (no pass-0 banding) at BWAMEM3_TIER_AVX512BW, where kswv sweeps 64 lanes
- * against the band kernel's 32, 100 at BWAMEM3_TIER_NEON, and 85 at every other tier. See
+ * (simd_dispatch.h): 100 at BWAMEM3_TIER_NEON and 60 at every other tier, AVX-512BW included. See
  * rescue_band_cost_pct_default and rb_cost_pct in rescue_band.cpp. */
 int rescue_band_cost_pct_default(int tier);
+/* Whether this process bands pruned pass-0 parents: banding on (rescue_band_enabled) and the
+ * pass-0 cost gate (BWA3_RESCUE_BAND_COST, else rescue_band_cost_pct_default for the running
+ * tier) above 0. Read once. */
+bool rescue_band_pass0_on();
 
 #endif

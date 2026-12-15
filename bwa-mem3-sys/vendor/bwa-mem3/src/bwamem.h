@@ -70,6 +70,8 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
  * `anchor_diagonal + read_length + band` arithmetic clear of int overflow. */
 #define MEM_RESCUE_KMER_MAX 16
 #define MEM_RESCUE_BAND_MAX 1000000
+/* Largest --max-rescue-window (mem_opt_t.max_rescue_window is an int). */
+#define MEM_MAX_RESCUE_WINDOW_MAX 2147483647
 /* K used by both bare `--rescue-kmer` and the --fast preset (the measured
  * wall-time optimum); named so the two parse sites and the help text cannot
  * drift apart. The band default is named for the same reason: mem_opt_init sets
@@ -164,6 +166,20 @@ enum mem_tie_break_mode { MEM_TIE_BREAK_INDEX = 0, MEM_TIE_BREAK_NAME = 1 };
 enum mem_meth_scoring { MEM_METH_SCORING_COLLAPSED = 0, MEM_METH_SCORING_GENOMIC = 1,
                         MEM_METH_SCORING_NEUTRAL = 2 };
 
+/* How --meth MAPQ is computed (--meth-mapq; mem_opt_t.meth_mapq).
+ *   SCORING:          MAPQ follows the --meth-scoring model.
+ *   CONVERSION_BLIND: MAPQ is capped at an estimate of what the same scoring gives with the
+ *                     mirror cell (read C x reference T on the C->T strand, read G x reference A
+ *                     on the G->A strand) freed as a conversion, at the same penalties: the
+ *                     alignments found are repriced on their genomic gap placement (see
+ *                     mem_meth_blind_rescore). Under genomic scoring a
+ *                     retained (methylated) C otherwise makes a short read look unique, so a MAPQ
+ *                     filter selects methylated molecules and inflates CpG methylation. Placement,
+ *                     CIGAR and the other tags stay the scoring model's. Resolved by
+ *                     meth_opts_finalize: the em-seq default with genomic scoring, and only ever
+ *                     left set under genomic. */
+enum mem_meth_mapq { MEM_METH_MAPQ_SCORING = 0, MEM_METH_MAPQ_CONVERSION_BLIND = 1 };
+
 /* --meth-seed-prune modes (mem_opt_t.meth_seed_prune). Shared here so the CLI
  * (fastmap.cpp) and the prune (bwamem.cpp) agree on the numeric values. */
 enum mem_meth_seed_prune { MEM_METH_PRUNE_OFF = 0, MEM_METH_PRUNE_SPEC30 = 1,
@@ -237,6 +253,7 @@ typedef struct mem_opt_t {
     int rescue_kmer;        // k-mer-anchored banded mate rescue: 0=off, else anchor k-mer length in [1,MEM_RESCUE_KMER_MAX] (opt-in, not byte-identical)
     int rescue_band;        // half-width (bp) of the band around the k-mer anchor diagonal, in [1,MEM_RESCUE_BAND_MAX]
     int rescue_skip;        // 1 = skip the mate-rescue SW outright when no k-mer anchor clears the vote floor; requires rescue_kmer (opt-in, not byte-identical)
+    int max_rescue_window;  // --max-rescue-window: drop a mate-rescue job whose window, insert-size range plus mate length before clipping, is longer than this; 0 = no cap (opt-in, not byte-identical; rescue_window.h)
     int max_XA_hits, max_XA_hits_alt; // if there are max_hits or fewer, output them all
     int8_t mat[25];         // scoring matrix; mat[0] == 0 if unset
     /* D3 (--meth): per-hypothesis substitution matrices, built from `mat` by
@@ -267,11 +284,14 @@ typedef struct mem_opt_t {
                             // picks the container, on every mode alike.
     int    bam_level;       // 0..9, BGZF deflate level (0 = uncompressed)
     int    bam_threads;     // BGZF deflate threads for --bam output (--bam-threads).
-                            // -1 = unset -> auto (n_threads/8 when bam_level>0);
+                            // -1 = unset -> auto (bam_threads_resolve, by level and -t);
                             // 0 = serial on the writer thread; N = that many.
     int    meth_mode;       // 1 = bisulfite mode (--meth)
     int    meth_scoring;    // bisulfite matrix mode (--meth-scoring):
                             // MEM_METH_SCORING_{COLLAPSED,GENOMIC,NEUTRAL}
+    int    meth_mapq;       // --meth-mapq: a mem_meth_mapq value (resolved by meth_opts_finalize)
+    int    meth_mapq_max_len; // --meth-mapq-max-len: conversion-blind caps only reads (pairs: an end)
+                              // this long or shorter; 0 = every length
     int    meth_seed_prune; // --meth-seed-prune: prune 3-letter over-seeding before
                             // SA resolution. 0 = off, 1 = spec30 (per-read two-regime),
                             // 2 = baseline (len<25 & hits>1). mem_opt_init sets 0, but
@@ -335,7 +355,7 @@ typedef struct mem_opt_t {
     int    supp_rep_hard_cap; // supp alnregs whose chain's seeds share >=this many genome hits are forced to MAPQ=0; 0 disables
     int    smem_dedup;        // 1 = dedup fully-identical SMEMs before SA expansion (--smem-dedup); 0 = off (default, byte-identical to baseline)
     int    alnreg_sort_fast;  // 1 = strict-total-order comparator + pdqsort at the mem_sort_dedup_patch sort sites (set by --fast); 0 = bwa-mem2's re-only comparator + ks_introsort (default, bwa-mem2-compatible)
-    int    skip_contained_ext; // 1 (default, --compat included) = skip banded-SW extension of seeds contained (same diagonal) in a longer in-chain seed; 0 = the reference extension path (--keep-contained-ext). Byte-identical to the reference path on all read lengths and under --meth: a contained seed is deferred past the main extension batch and skipped only when the real post-extension containment purge (PE18) confirms it against its container's extended alnreg; otherwise it is extended in a second batch. The proof needs a non-negative -A (mem_skip_contained_ext_sound); the extension driver runs the reference path outside that envelope whatever this says. Pure speed lever, so it is on by default; --skip-contained-ext is the deprecated (accepted, no-op) spelling of the default.
+    int    skip_contained_ext; // 1 (default, --compat included) = skip banded-SW extension of the seeds the post-extension containment purge (Pass 3) discards; 0 = the reference extension path (--keep-contained-ext). Default: the staged extension (ext_staged_mode in bwamem.cpp) holds back seeds on an earlier seed's diagonal (on a read longer than BWA3_EXT_WIDE_MINLEN, 151, every seed but its chain's first); Pass 3 purges most of them unextended, and once it is about to keep one, that read's remaining held-back seeds are extended (on aarch64, for a read longer than BWA3_EXT_WIDE_MINLEN, in up to BWA3_EXT_WAVES = 3 batches, each but the last extending only the seed it paused on); byte-identical to the reference path whatever the scoring. Under BWA3_EXT_STAGED=0 the two-wave deferral runs instead; its proof needs a non-negative -A (mem_skip_contained_ext_sound), and the driver runs the reference path outside that envelope whatever this says. It changes only which seeds are extended, never the output, so it is on by default; --skip-contained-ext is the deprecated (accepted, no-op) spelling of the default.
     int    band_start;       // >0 = adaptive chain-geometry banding active (start band; set to ADAPTIVE_BAND_START by --adaptive-band); 0 = off (byte-identical). Long-read speed lever; no-op on the 8-bit short-read tier.
     int    band_cert;        // 1 = sound (byte-identical) adaptive band via per-pair tie-break certificate (default); 0 = off, set by --fast/--adaptive-band (which use the aggressive band_start heuristic instead). Skips the wide DP on provably-narrow pairs with bit-for-bit-identical output.
     /* --compat: the selected output-compatibility target. Non-NULL on any
@@ -351,6 +371,20 @@ typedef struct mem_opt_t {
     const compat_target_t *compat;
 } mem_opt_t;
 
+/* Whether the conversion-blind MAPQ cap applies. meth_opts_finalize leaves CONVERSION_BLIND set
+ * only for em-seq with genomic scoring: it resolves collapsed to SCORING (collapsed already frees
+ * the mirror cell) and refuses TAPS/5-base and neutral. */
+static inline int meth_mapq_conversion_blind(const mem_opt_t *opt)
+{
+    return opt->meth_mode && opt->meth_mapq == MEM_METH_MAPQ_CONVERSION_BLIND;
+}
+
+/* Whether --meth-mapq-max-len lets the conversion-blind cap apply to a read of length l (for a
+ * pair, the shorter end's): the bias it removes is a short-read one. */
+static inline int meth_mapq_blind_len(const mem_opt_t *opt, int l)
+{
+    return opt->meth_mapq_max_len <= 0 || l <= opt->meth_mapq_max_len;
+}
 
 struct mem_alnreg_t;
 class RescueBandBatch;   // rescue_band.h
@@ -454,23 +488,13 @@ typedef struct mem_alnreg_t {
      * record sat at position r-1 of the previous dedup call's post-window
      * (reference-end ordered) array. The next dedup-only call starts its `re`
      * sort from that order; the value is never trusted for correctness (a
-     * stale or duplicate rank only costs time). Lives in what was the padding
-     * between `rid` and `c`, so the record stays 112 bytes (static_assert
-     * below). Fresh records are zero-initialised on every alignment-creation
+     * stale or duplicate rank only costs time). Fills the four bytes after `rid`
+     * that the 8-byte fields would otherwise leave as padding, so it costs the
+     * record nothing (static_assert below). Fresh records are zero-initialised on every alignment-creation
      * path (calloc at extension, memset in mate rescue), so a new record reads
      * as unranked; the --dedup-reads memo copy instead carries the
      * representative's rank, which the sort validates rather than trusts. */
     int32_t dedup_re_rank;
-    /* `c` and `hash` never live at the same time, so they share 8 bytes.
-     * c: back-pointer to the originating chain, set at alnreg creation and read
-     * only by the seedcov walks inside extension; mem_kernel2_core NULLs it at
-     * exit, after which the chain is freed. hash: the tie-break key, written
-     * first by mem_mark_primary_se in the SAM stage and read only after that.
-     * Mate rescue memsets its new records, so they start at 0 like the rest. */
-    union {
-        mem_chain_t *c;
-        uint64_t hash;
-    };
     int score;      // best local SW score
     int truesc;     // actual score corresponding to the aligned region; possibly smaller than $score
     int sub;        // 2nd best SW score
@@ -481,8 +505,26 @@ typedef struct mem_alnreg_t {
     int seedcov;    // length of seeds fully inside the region; read only by the legacy MAPQ (-Q <= 0).
                     // Extension paths recount it only under mem_want_seedcov (else it stays 0);
                     // mate rescue sets it directly
-    int secondary;  // index of the parent hit shadowing the current hit; <0 if primary
-    int secondary_all;
+    /* `c` and the secondary pair never live at the same time, so they share
+     * 8 bytes.
+     * c: back-pointer to the originating chain, set at alnreg creation and read
+     * only by the seedcov walks inside extension (mem_chain2aln_across_reads_V2).
+     * mem_kernel2_core NULLs it at exit, before anything else reads the region,
+     * and the chain is freed then. NULL is all-zero bytes, so secondary and
+     * secondary_all leave extension as 0, the value calloc gave them, as when
+     * they had storage of their own. Nothing reads or writes either during
+     * extension: mem_mark_primary_se sets both, later.
+     * secondary: index of the parent hit shadowing the current hit; <0 if primary.
+     * Mate rescue memsets its new records, so they start at 0 like the rest.
+     * (The primary-marking tie-break hash is not stored at all:
+     * mem_mark_primary_se derives it where it sorts.) */
+    union {
+        mem_chain_t *c;
+        struct {
+            int secondary;
+            int secondary_all;
+        };
+    };
     /* Extension consumes seedlen0 before projection; successful lifts reuse
      * the word for their source contig, discriminated by alt_bw != 0. */
     union { int seedlen0; int alt_source_rid; };
@@ -521,9 +563,12 @@ typedef struct mem_alnreg_t {
     float frac_rep;
 } mem_alnreg_t;
 #ifdef __cplusplus
-static_assert(sizeof(mem_alnreg_t) == 96,
-              "mem_alnreg_t must stay 96 bytes: it is held for every region of every read in a "
+static_assert(sizeof(mem_alnreg_t) == 88,
+              "mem_alnreg_t must stay 88 bytes: it is held for every region of every read in a "
               "batch, and the dedup sorts that gather it are bound by its size");
+static_assert(sizeof(((mem_alnreg_t *) 0)->c) == 2 * sizeof(int),
+              "mem_alnreg_t::c must exactly cover secondary and secondary_all, so NULLing it "
+              "leaves both at 0");
 #endif
 
 /* The dedup join: p absorbs q, so p's count grows by q's count plus one. Both
@@ -548,6 +593,46 @@ static inline int mem_alnreg_score_lt(const mem_alnreg_t *a, const mem_alnreg_t 
 }
 
 typedef struct { size_t n, m; mem_alnreg_t *a; int capped_w; } mem_alnreg_v;
+
+/* Lazy rescue score2. A mate-rescue region whose banded pass 0 left score2 pending
+ * (RB_SCORE2_PENDING) stores csub = MEM_CSUB_PENDING(regid): <= -2, which no computed csub is
+ * (those are -1 or a score). Every csub read that can see such a region goes through mem_csub(),
+ * which passes a pending value to mem_csub_note. Once the chunk's emit has begun
+ * (mem_pe_lazy_post_begin), that returns the score2, computed on the spot from the staged rescue
+ * job; otherwise (BWA3_RESCUE_LAZY_INLINE=0, the fallback) it notes the read and returns -1, and
+ * the paired-end emit (mem_sam_pe_batch_post) then redoes the pair once the noted score2 values
+ * are computed (mem_pe_lazy_flush).
+ *
+ * Other than the lazy code's own pending checks (mem_pe_has_pending, mem_pe_lazy_flush), the raw
+ * csub reads left cannot see a pending value, each for its own reason, which a change to
+ * when lazy score2 runs must keep: the dedup patch merges (sort_dedup_patch_impl, `p->csub =
+ * max(...)`) run only with bns, and the rescue dedups pass none; the read memo's field compare
+ * (read_memo_alnreg_field_diff) runs before mate rescue; the --meth conversion-blind readers
+ * (mem_meth_blind_se_caps, mem_meth_blind_reprice) and the --alt-project trace (alt_lift.cpp) run
+ * only where mem_pe_lazy_on keeps lazy score2 off. */
+#define MEM_CSUB_PENDING(regid) (-2 - (int)(regid))
+static inline int mem_csub_regid(int csub) { return -2 - csub; }
+int mem_csub_note(int csub);
+/* > 0 while a reader whose result ignores csub runs (mem_gen_alt's XA hits without -u, whose XB
+ * entries print a MAPQ that reads csub, and its secondary hits under -u, whose MAPQ is 0; and
+ * mem_reg2sam's conversion of a secondary, printed with MAPQ 0 and no XS): a pending csub read
+ * there is not noted or computed, and reads as -1, or as its score2 if an inline read already
+ * computed it. */
+extern thread_local int g_mem_csub_quiet;
+/* Holds g_mem_csub_quiet up for its scope (when on), so no exit from a quiet reader leaves it set. */
+struct mem_csub_quiet_scope {
+    const bool on;
+    explicit mem_csub_quiet_scope(bool q = true) : on(q) { if (on) g_mem_csub_quiet++; }
+    ~mem_csub_quiet_scope() { if (on) g_mem_csub_quiet--; }
+    mem_csub_quiet_scope(const mem_csub_quiet_scope &) = delete;
+    mem_csub_quiet_scope &operator=(const mem_csub_quiet_scope &) = delete;
+};
+static inline int mem_csub(const mem_alnreg_t *a)
+{
+    const int c = a->csub;
+    if (c <= -2) return mem_csub_note(c);
+    return c;
+}
 /* One slot per read in a batch (worker_t::regs), so every byte here is paid per
  * read in every mode: keep it at 32 bytes. Per-mode extras (the --alt-project
  * primary OA:Z candidate, say) go in a side array allocated only in that mode. */
@@ -585,6 +670,9 @@ typedef struct { // This struct is only used for the convenience of API.
      * (meth_mem_aln_to_bam) sources the XG strand tag and the XM source
      * strand from THIS, not from the (now retired) f/r contig direction. */
     int8_t meth_hypothesis;
+    /* --meth-mapq conversion-blind: the MAPQ the cap replaced, plus one (YQ:i); 0 when the cap
+     * did not lower this record's MAPQ. In what was tail padding. */
+    uint8_t yq1;
 } mem_aln_t;
 
 // struct
@@ -615,9 +703,13 @@ typedef struct
     int32_t *query_pos_ar[MAX_THREADS];
     uint8_t *enc_qdb[MAX_THREADS];
     
+    // matchArray capacity, in SMEM entries.
     int64_t wsize_mem[MAX_THREADS];
-    int64_t wsize_mem_s[MAX_THREADS];
-    int64_t wsize_mem_r[MAX_THREADS];
+    // Capacity, in int32_t entries, of min_intv_ar, query_pos_ar and rid. Separate from
+    // wsize_mem, which mem_collect_smem grows for matchArray alone: a shared gate stopped
+    // growing these arrays after a thread's first block. Sized per block by
+    // mem_seed_scratch_reserve to at least max(bases, reads).
+    int64_t wsize_seed_ar[MAX_THREADS];
     // enc_qdb byte-size tracker. Separate from wsize_mem because
     // mem_collect_smem repurposes wsize_mem as an SMEM-entry count, which
     // breaks the byte-count invariant for enc_qdb on short-read workloads
@@ -625,20 +717,15 @@ typedef struct
     // silently undersized between batches.
     int64_t wsize_qdb[MAX_THREADS];
 
-    // Lockstep SMEM batching per-slot state. One pair of contiguous SMEM
-    // buffers per thread, each of size SMEM_LOCKSTEP_N * lockstep_buf_cap[tid].
-    // Per-slot views are stride-offset into these at lockstep driver entry.
-    // Grown on demand when the batch's max_readlength exceeds the per-slot
-    // capacity.
-    SMEM    *lockstep_prev[MAX_THREADS];
-    SMEM    *lockstep_match_buf[MAX_THREADS];
-    int64_t  lockstep_buf_cap[MAX_THREADS];
-
-    // Reusable per-thread scratch for smem_sort_rid_mn's rid counting sort (audit
-    // SEED-15). Owned here so the count/offset, (key, idx) and gather buffers
-    // are allocated once and grown on demand instead of malloc/free'd per batch.
-    // Each worker thread touches only its own [tid] slot, so the reuse is safe
-    // by construction even though the FMI_search instance itself is shared.
+    // Reusable per-thread scratch for smem_sort_rid_mn_gather's rid counting
+    // sort (audit SEED-15). Owned here so the count/offset, (key, idx) and
+    // gather buffers are allocated once and grown on demand instead of
+    // malloc/free'd per batch. Each worker thread touches only its own [tid]
+    // slot, so the reuse is safe by construction even though the FMI_search
+    // instance itself is shared. Its tmp is not only scratch: when a batch has
+    // two or more SMEMs, mem_collect_smem returns tmp, which then holds the
+    // batch's sorted SMEMs until mem_kernel1_core has chained them, so nothing
+    // else may sort on or grow smem_sort_scratch[tid] in that window.
     SmemSortScratch smem_sort_scratch[MAX_THREADS];
 
     // Per-tid narrowing offsets for batched mate rescue, indexed by regid:
@@ -649,21 +736,33 @@ typedef struct
     // _post may run on different threads for the same tid. Plain pointer + capacity
     // (not a std::vector) so a zero-filled mem_cache is a valid empty one. Grown on
     // demand by _pre; freed with the other per-tid buffers.
-    int32_t *rescue_narrow_off[MAX_THREADS];
+    // Each entry also holds the length of the window that pair's SW runs on, which
+    // --meth-mapq conversion-blind's shadow reads under --rescue-kmer to re-align the
+    // same columns (mem_meth_blind_reprice).
+    struct rescue_narrow_t { int32_t off, len; };
+    rescue_narrow_t *rescue_narrow[MAX_THREADS];
     int64_t  rescue_narrow_cap[MAX_THREADS];
+
+    // Per-tid, per --meth strand group (bit 1 OT, bit 0 OB): whether mem_matesw_batch_pre
+    // enqueued any window narrower than its full window in the current batch (an exact-pruning
+    // hull or --rescue-kmer). Cleared when _pre starts a batch (pcnt == 0); mem_sam_pe_batch
+    // reads it to skip the x86 --meth length sort of a group with nothing narrowed (set on x86
+    // only, at most twice a batch, since the per-tid bytes share cache lines). Any value is
+    // safe: it only picks the order a group is scored in.
+    uint8_t  rescue_meth_narrowed[MAX_THREADS];
 
     // Per-tid rescue skip sets (the orientations an anchor needs no rescue SW for; unrelated to
     // the --rescue-skip option), indexed by anchor (gcnt / 4): mem_matesw_batch_pre records each
-    // anchor's 4-bit set (scanned, or probed from a sorted copy of the mate list) and
-    // mem_pair_resolve_batch_post hands it back to mem_matesw_batch_post while the mate list is
-    // still the one _pre scanned. Same lifetime and growth as rescue_narrow_off.
+    // anchor's 4-bit set (scanned, or probed from a sorted copy of the mate list) and the rescue
+    // half (mem_pe_rescue_apply) hands it back to mem_matesw_batch_post while the mate list is
+    // still the one _pre scanned. Same lifetime and growth as rescue_narrow.
     uint8_t *rescue_skip_set[MAX_THREADS];
     int64_t  rescue_skip_set_cap[MAX_THREADS];
 
     // Per-tid banded-rescue plans (rescue_band.h): mem_matesw_batch_pre plans the
     // banded pass 0 of each enqueued pair and mem_sam_pe_batch runs it, so the plan
     // lives with the batch's other per-tid state for the same reason as
-    // rescue_narrow_off. NULL until the first plan; created by _pre, freed with the
+    // rescue_narrow. NULL until the first plan; created by _pre, freed with the
     // other per-tid buffers (rescue_band_batch_free).
     RescueBandBatch *rescue_band[MAX_THREADS];
 
@@ -674,6 +773,30 @@ typedef struct
     // shared across threads — every thread sees the same pointer.
     uint8_t *ref_string;
 } mem_cache;
+
+/* Grow all three per-thread pair arrays to new_wsize plus MAX_LINE_LEN, preserving
+ * their live contents. Updates wsize; callers must reload every pointer alias. */
+void matesw_pair_arrays_grow(mem_cache *mmc, int32_t tid, int64_t new_wsize);
+
+/* Size thread tid's seeding buffers for a block of nseq reads and tot_len bases (> 0):
+ * enc_qdb (tot_len bytes), matchArray (>= tot_len SMEMs, round 1's bound) and the
+ * per-read int arrays (>= max(tot_len, nseq) entries). Each has its own capacity. */
+void mem_seed_scratch_reserve(mem_cache *mmc, int tid, int nseq, int64_t tot_len);
+
+/* Free thread tid's seeding buffers (matchArray, the per-read int arrays, enc_qdb and
+ * smem_sort_scratch) and zero their capacities. NULL-safe: a thread that never seeded a
+ * block holds only NULLs. */
+void mem_seed_scratch_free(mem_cache *mmc, int tid);
+
+/* Seed one block of nseq reads (rounds 1-3) on thread tid's buffers, which
+ * mem_seed_scratch_reserve sized for it; seed_ar_cap is the capacity of min_intv_ar,
+ * query_pos_ar and rid. Returns the SMEMs (tot_smem of them) sorted by (rid, m, n),
+ * in thread tid's sort scratch or matchArray: valid until the thread seeds its next block.
+ * mem_kernel1_core is the production caller. */
+SMEM *mem_collect_smem(FMI_search *fmi, const mem_opt_t *opt, const bseq1_t *seq_, int nseq,
+                       SMEM *matchArray, int32_t *min_intv_ar, int32_t *query_pos_ar,
+                       uint8_t *enc_qdb, int32_t *rid, int64_t seed_ar_cap, mem_cache *mmc,
+                       int64_t &tot_smem, int tid);
 
 struct read_memo_state;     /* read_memo.h */
 struct read_memo_handoff;   /* read_memo.h */
@@ -688,8 +811,8 @@ typedef struct worker_t {
     bseq1_t          *seqs;
     mem_alnreg_v     *regs;
     int64_t           n_processed;
-    /* Per-THREAD chaining scratch: nthreads * BATCH_SIZE entries, indexed by
-     * tid (see worker_alloc). Renamed from chain_ar/seedBuf when they stopped
+    /* Per-THREAD chaining scratch: nthreads * BATCH_SIZE * xbatch_ext entries,
+     * indexed by tid (see worker_alloc). Renamed from chain_ar/seedBuf when they stopped
      * being nreads-sized seq_id-indexed arrays, so that any out-of-tree code
      * still doing `w.chain_ar + seq_id` fails to compile rather than silently
      * running off the end of a much smaller allocation. */
@@ -730,7 +853,47 @@ typedef struct worker_t {
      * its record if it ends up unmapped; rid < 0 when there is none. NULL in
      * every other mode, so they carry no per-read memory or writes for it. */
     mem_alnreg_t     *alt_oa;
+    /* Blocks of BATCH_SIZE reads per align work item (mem_xbatch_ext() at
+     * worker_alloc_ref, for the run's input and reference): chain_scratch
+     * holds xbatch_ext * BATCH_SIZE entries per thread and seed_scratch
+     * xbatch_ext seed windows. 0 is read as 1. */
+    int32_t           xbatch_ext;
+    /* Blocks of BATCH_SIZE reads per paired-end SAM work item without the override
+     * (mem_xbatch_sam_default() at worker_alloc_ref); the SAM pass of its own applies
+     * BWA3_XBATCH_SAM over it. 0 (a worker not sized by worker_alloc_ref) is read as
+     * mem_xbatch_sam_default(1, 0, 0), the reference-independent default. */
+    int32_t           xbatch_sam;
+    /* Projection + effective conversion-blind only: retained ORIGINAL regions
+     * before real projection/grouping/filtering, parallel to regs/alt_oa.
+     * An a==NULL slot means no ALT candidate; each other slot owns its copy. */
+    mem_alnreg_v     *alt_src;
 } worker_t;
+
+/* Blocks of BATCH_SIZE reads per align work item for paired-end (is_pe != 0)
+ * or single-end reads against a reference of l_pac bases (0: unknown), see
+ * XBATCH_EXT_DEFAULT in macro.h. BWA3_XBATCH_EXT, when set, is returned for
+ * every input. */
+int mem_xbatch_ext(int is_pe, int64_t l_pac, int is_meth);
+/* Whether a Zen 3 host keeps one block per align item for these inputs: every input
+ * except paired-end reads against a reference of 1 to XBATCH_EXT_ZEN3_PE_MAX_LPAC - 1
+ * bases (macro.h). Pure; mem_xbatch_ext applies it on Zen 3 only. */
+int mem_xbatch_zen3_one_block(int is_pe, int64_t l_pac);
+/* Blocks per paired-end SAM item for these inputs, without reading the environment. */
+int mem_xbatch_sam_default(int is_pe, int64_t l_pac, int is_meth);
+/* Apply BWA3_XBATCH_SAM over a cached worker default; 0 uses the reference-independent
+ * default. A malformed override is fatal. Call only for a separate paired-end SAM pass. */
+int mem_xbatch_sam_resolve(int default_blocks);
+/* Whether a non-memoized cohort slice emits SAM during alignment (SE, or PE with a
+ * fixed insert size). Whole-batch callers additionally gate fusion on read-memo state.
+ * For smart pairing, pass the classified reads' options, not the CLI's mixed-input flags. */
+int mem_cohort_emits_in_align(const mem_opt_t *opt, const mem_pestat_t *pes0);
+/* Probe width's clip slack: widened ceil numerator; non-positive e_min uses the startup band. */
+int mem_probe_clip_slack(int pen_clip, int e_min);
+/* Whether the aarch64 small-reference pooling rule covers these inputs: paired-end
+ * reads outside --meth (is_meth == 0) against a reference of 1 to
+ * XBATCH_ARM_SMALLREF_MAX_LPAC - 1 bases (macro.h).
+ * Pure and platform-independent: callers apply it on aarch64 Linux builds only. */
+int mem_xbatch_arm_smallref(int is_pe, int64_t l_pac, int is_meth);
 
 /* D3 (--meth, PR-3) helpers. In --meth, this returns the ORIGINAL bns/pac/
  * ref_string the chaining/extension/pairing/output layers must use; outside
@@ -779,12 +942,12 @@ typedef kvec_t(int) int_v;
 
 mem_opt_t *mem_opt_init(void);
 void mem_fill_scmat(int a, int b, int8_t mat[25]);
-/* True iff the contained-seed extension skip (opt->skip_contained_ext) is
+/* True iff the two-wave contained-seed deferral (BWA3_EXT_STAGED=0) is
  * byte-identical to the reference extension path under opt's scoring: the
  * proof needs cal_max_gap to be non-decreasing in its argument, which holds for
- * every non-negative match score (-A). The extension driver runs the reference
- * path when this is false, whatever the flag says; main_mem reads it only to
- * report that. */
+ * every non-negative match score (-A). Under BWA3_EXT_STAGED=0 the driver runs the
+ * reference path when this is false; the default staged extension ignores it.
+ * main_mem reads it only to report that. */
 int mem_skip_contained_ext_sound(const mem_opt_t *opt);
 /* True iff the certified adaptive band (opt->band_cert) is safe to apply under the
  * current scoring/gap/zdrop parameters. The certificate bounds the optimal score but
@@ -820,7 +983,8 @@ void mem_opt_apply_meth_defaults(mem_opt_t *opt, const mem_opt_t *opt0);
  * and reprobe are expert-only, resolved from env (BWAMEM3_DEDUP_Z default 2.0,
  * BWAMEM3_DEDUP_REPROBE default 12000000) -- no CLI flag, matching the house
  * style for BWAMEM3_* tuning knobs. Must be called before the first alignment
- * batch; invalid values are fatal. CLI(mode) > env > default. */
+ * batch. A bad --dedup, BWAMEM3_DEDUP_Z or BWAMEM3_DEDUP_REPROBE is fatal; a bad
+ * or empty BWAMEM3_DEDUP warns and the default applies. CLI(mode) > env > default. */
 void mem_dedup_configure(const char *mode_arg);
 
 // Skip-short-seed extension filter: drop seeds shorter than min_ext_len from a
@@ -852,19 +1016,124 @@ int mem_chain_weight(const mem_chain_t *c);
 
 /* `oa` (--alt-project primary only, else NULL): the read's OA:Z candidate,
  * written on its record if the read ends up unmapped and oa->rid >= 0. */
+/* id >= 0: the id the regions were marked with, which --meth-mapq conversion-blind needs to redo
+ * their selection (mem_meth_blind_se_caps); -1: no cap. id >= 0 requires the single-end worker's
+ * own marking (mem_mark_primary_se_rec in bwamem.cpp), which under conversion-blind leaves each
+ * region's input position in dedup_re_rank for the shadow to rebuild the real pass's tie-break
+ * hashes from; mem_mark_primary_se does not, so a caller that marks with it must pass -1.
+ * A nonempty alt_src requires that ID and the original read, and routes eligible
+ * reads through source-space projection. Eligible lifted regions without their
+ * source snapshot are an invariant failure. */
 void mem_reg2sam(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
                  bseq1_t *s, mem_alnreg_v *a, int extra_flag, const mem_aln_t *m,
-                 const mem_alnreg_t *oa = NULL);
+                 const mem_alnreg_t *oa = NULL, int64_t id = -1,
+                 const mem_alnreg_v *alt_src = NULL);
+/* Whether `anchor` can be mem_reg2aln's unmodified conversion of region `p`
+ * (the anchored-record check; see bwamem.cpp). Exported for the unit tests: the
+ * aligner calls it only under BWA_MEM3_DEBUG_ANCHOR_CHECK. */
+int mem_aln_is_conversion_of(const mem_opt_t *opt, const bntseq_t *bns,
+                             const mem_aln_t *anchor, const mem_alnreg_t *p);
 /* mem_reg2sam that reuses `anchor`, the caller's unmodified mem_reg2aln of
  * a->a[anchor_k], instead of converting that region again (anchor NULL or
  * anchor_k < 0: none). The caller keeps ownership of `anchor`, whose CIGAR
- * buffer must stay valid for the call. If region anchor_k is emitted, an anchor
- * whose contig, position, strand, flag, MAPQ, scores, ALT fields or methylation
- * hypothesis disagree with that region is a fatal error (err_fatal). */
+ * buffer must stay valid for the call. The caller must pass mem_reg2aln's
+ * unmodified conversion of a->a[anchor_k]: under BWA_MEM3_DEBUG_ANCHOR_CHECK,
+ * if region anchor_k is emitted, an anchor whose contig, position, strand, flag,
+ * MAPQ, scores, ALT fields or methylation hypothesis disagree with that region
+ * is a fatal error (err_fatal); other builds do not check, and a wrong anchor
+ * there emits another region's alignment without a diagnostic. So every new
+ * caller of the anchored path must be covered by the BWA_MEM3_DEBUG_ANCHOR_CHECK
+ * build (CI's debug-macro job runs the test suite with it).
+ * placement_matched, when supplied, is parallel to a: count unmatched emitted
+ * nonsecondary records only after uncapped MAPQ passes the existing ceilings.
+ * Selection helpers never count emissions; other callers leave it NULL. */
 void mem_reg2sam_anchored(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
                           bseq1_t *s, mem_alnreg_v *a, int extra_flag, const mem_aln_t *m,
                           int anchor_k, const mem_aln_t *anchor,
-                          const mem_alnreg_t *oa = NULL);
+                          const mem_alnreg_t *oa = NULL, const int *mapq_cap = NULL,
+                          const uint8_t *placement_matched = NULL);
+
+/* --meth-mapq conversion-blind (mem_meth_mapq). mapq_cap above, when non-NULL, holds each
+ * region's cap (255: none): a primary or supplementary record's MAPQ above it is lowered to it,
+ * and the MAPQ it would otherwise have had kept in mem_aln_t.yq1 (YQ:i).
+ *
+ * The helpers below are internal to the aligner (bwamem.cpp and bwamem_pair.cpp):
+ * mem_meth_blind_prefix: the running counts of C (pc) and G (pg) in the original read, and the
+ * read in 2-bit codes (query; N is 4), as mem_meth_blind_rescore takes it.
+ * mem_meth_blind_bound: an upper bound on how much freeing the mirror cell can raise region ar's
+ * score (mem_meth_blind_rescore): a+b for each read base the mirror cell can take (C on the C->T
+ * strand, G on the G->A strand) in the read, plus, when one lies outside the query span, a match
+ * for each base past the span; 0 for a non-meth region.
+ * mem_meth_blind_rescore: raises ar's score and truesc by what freeing the mirror cell gains on
+ * the path its score was taken from: a+b per mirror mismatch on it (on its diagonal when it is
+ * certainly gap-free, else on its genomic CIGAR, made with emission's band), and what the path
+ * then gains by extending past where the genomic one stopped, within the read and the region's
+ * contig. When it raises the score, it also moves ar's span (qb, qe, rb, re) to the path that
+ * score is taken over, so that mem_approx_mapq_se's identity and mem_mark_primary_se's overlaps
+ * read the raised score on its own span.
+ * mem_meth_blind_tmp: mem_mark_primary_se's near-tie margin. */
+void mem_meth_blind_prefix(const char *orig, int l_query, std::vector<int> *pc, std::vector<int> *pg,
+                           std::vector<uint8_t> *query);
+int mem_meth_blind_bound(const mem_opt_t *opt, const bntseq_t *bns, const std::vector<int> &pc,
+                         const std::vector<int> &pg, const mem_alnreg_t *ar);
+void mem_meth_blind_rescore(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
+                            int l_query, const uint8_t *query, mem_alnreg_t *ar);
+/* Snapshot retained ORIGINAL source regions iff one is ALT. The caller owns
+ * snapshot->a and must supply an empty slot. No read-length gate at capture. */
+void mem_meth_project_capture(const mem_alnreg_v *regions, mem_alnreg_v *snapshot);
+/* Free the owned copy and clear the slot for reuse. NULL is allowed. */
+void mem_meth_project_release(mem_alnreg_v *snapshot);
+/* Existing opt-in projection trace only: account side-array capacity changes,
+ * then report capture fraction, peak live bytes (slots + copies) and unmatched
+ * emitted nonsecondary real records with positive final uncapped output MAPQ
+ * at worker close. No counters on the shadow pass. */
+void mem_meth_project_account_slots(size_t old_count, size_t new_count);
+/* Trace source-owned bytes before a new cohort takes ownership, excluding reusable slots. */
+void mem_meth_project_batch_begin(const mem_alnreg_v *slots, size_t count);
+/* Column-max rescue evidence outside the genomic end zone, excluding the repriced
+ * placement's locus. query/ref/mat are in the rescue window's scoring orientation;
+ * is_rev maps those coordinates back to the original read and doubled reference. */
+int mem_meth_project_rescue_csub(const mem_opt_t *opt, const mem_alnreg_t *placement,
+                                int l_query, const uint8_t *query, int l_ref, const uint8_t *ref,
+                                const int8_t *mat, int64_t wrb, int64_t l_pac,
+                                bool is_rev, int score, int te);
+void mem_meth_project_trace_stats(void);
+/* Emission-only diagnostics, after the existing uncapped ceilings; cap helpers
+ * never count records. flags includes any encoded-secondary bits. */
+void mem_meth_project_record_emission(int flags, int final_uncapped_mapq, bool matched);
+/* One update per snapshotted pair, including pairs with zero accepted rescues. */
+void mem_meth_project_record_rescues(size_t accepted_copies);
+/* Independently source-reprice, project and filter; no marking or real side effects. */
+void mem_meth_project_regions(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
+                               const bseq1_t *read, const mem_alnreg_v *snapshot,
+                               std::vector<mem_alnreg_t> *out);
+/* Same source shadow using the unchanged original read's decoded query and C/G
+ * prefixes from mem_meth_blind_prefix. Borrows read-only arrays for this call. */
+void mem_meth_project_regions_prepared(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
+                                       int l_query, const mem_alnreg_v *snapshot,
+                                       const std::vector<int> &pc, const std::vector<int> &pg,
+                                       const std::vector<uint8_t> &query, std::vector<mem_alnreg_t> *out);
+/* After real SE marking: placement-matched caps from independent source selection.
+ * Returns 0 only when inactive/ineligible; otherwise fills every cap and optional
+ * placement_matched byte. Matching info is per-call emission provenance, never
+ * counter updates: a zero cap alone cannot distinguish a matched tie from absence. */
+int mem_meth_project_se_caps(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
+                              const bseq1_t *read, const mem_alnreg_v *real,
+                              const mem_alnreg_v *snapshot, int64_t id, int *cap,
+                              uint8_t *placement_matched = NULL);
+/* The MAPQ the SE / no-pair emitter (mem_reg2sam_anchored) writes, before any cap, for region j
+ * of a conversion-blind shadow v (projection or original-index) that it emits: the single-end
+ * MAPQ, lowered as a supplementary record's is (to the first emitted record's MAPQ unless
+ * MEM_F_KEEP_SUPP_MAPQ or an ALT record, and to 0 under --supp-rep-hard-cap). v is in emission
+ * order, after mem_mark_primary_se. */
+int mem_meth_blind_emitted_mapq(const mem_opt_t *opt, const mem_alnreg_v *v, int j);
+static inline int mem_meth_blind_tmp(const mem_opt_t *opt)
+{
+    int tmp = opt->a + opt->b;
+    tmp = opt->o_del + opt->e_del > tmp ? opt->o_del + opt->e_del : tmp;
+    tmp = opt->o_ins + opt->e_ins > tmp ? opt->o_ins + opt->e_ins : tmp;
+    return tmp;
+}
 
 int mem_approx_mapq_se(const mem_opt_t *opt, const mem_alnreg_t *a) ;
 /* --alt-project primary: the number of read ends (an SE read, or one end of a
@@ -872,6 +1141,12 @@ int mem_approx_mapq_se(const mem_opt_t *opt, const mem_alnreg_t *a) ;
  * ALT hits, summed over threads since the last reset (main_mem resets it). */
 long mem_alt_primary_demoted(void);
 void mem_alt_primary_demoted_reset(void);
+/* This thread's share of mem_alt_primary_demoted since the thread started, and
+ * the undo for records it counted that were then discarded (the lazy score2
+ * emit drops a pair's first records and emits them again: mem_sam_pe_batch_post,
+ * mem_pe_lazy_flush), so each written record counts once. */
+long mem_alt_primary_demoted_thread(void);
+void mem_alt_primary_demoted_unmark(long n);
 /* Append the OA:Z value "RNAME,POS,strand,CIGAR,MAPQ,NM;" for ALT region `ar`
  * of read `s` to `out` (POS 1-based, CIGAR soft-clipped). */
 void mem_aln_oa_string(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
@@ -932,12 +1207,17 @@ void sortPairsLenExt(SeqPair *pairArray, int32_t count, SeqPair *tempArray,
                      int &numPairs1, int score_a, int w, int zdrop);
 /* The 16-bit kernel's pair order, chosen per call: len1-major (len2 ties) when strictly more
  * than half of the pairs have len1 < len2, else len2-major (len1 ties); sortPairsLen16 applies
- * it as two stable counting sorts (hist: MAX_SEQ_LEN16 + 1 slots; tempArray: count slots, not
+ * it as the order of two stable counting sorts (hist: MAX_SEQ_LEN16 + 1 slots; tempArray: count slots, not
  * overlapping pairArray). `diverted` keys len1 as max(len1, len2), the diverted 8-bit call's
  * key. Exposed for test/unit/test_bsw16_pair_order.cpp; see bwamem.cpp. */
 bool bsw16_len1_major_order(const SeqPair *pairArray, int32_t count);
 void sortPairsLen16(SeqPair *pairArray, int32_t count, SeqPair *tempArray, int32_t *hist,
                     bool diverted);
+/* The 16-bit ladder's long-pair split under the certified band: moves the pairs of pa[0, n) whose
+ * shorter side is at least maxlen (min(len1, len2) >= maxlen; none when maxlen <= 0) to the front
+ * and returns how many; those skip the narrow rung (BWA3_BSW16_PROBE_MAXLEN, default 160). Exposed
+ * for test/unit/test_bsw16_probe_skip.cpp; see bwamem.cpp. */
+int bsw16_probe_skip_front_at(SeqPair *pa, int n, int maxlen);
 /* Test seam for test/unit/test_bandedswa_lane_indep.cpp and test/unit/test_bsw16_pair_order.cpp;
  * the aligner does not call it. Runs one extension-tier kernel call on `bsw` the way the aligner
  * does outside --meth: extension dedup (BWAMEM3_DEDUP / mem_dedup_configure) over the n pairs,
@@ -955,6 +1235,16 @@ enum BswExtCall : int { BSW_EXT_CALL_SCALAR = 0, BSW_EXT_CALL_16 = 1, BSW_EXT_CA
 enum { BSW_EXT_CALL_8_MAX_W = 124 };   /* the 8-bit tier's widest band; past it the call diverts */
 void bsw_extend_tier_call(BswExtCall tier, IBandedPairWiseSW *bsw, SeqPair *pa, uint8_t *ref,
                           uint8_t *qer, int n, int32_t w, SeqPair *sort_scratch, int32_t *hist);
+
+/* Test seam for test/unit/test_bandedswa_lane_indep.cpp; the aligner never calls it. on: the
+ * extension dedup gives every pair of a batch the fingerprint fp instead of its own, so every
+ * pair collides with every other and only the byte compare can keep distinct jobs apart;
+ * off: the real fingerprint. Not for concurrent use with extension calls. */
+void bsw_dedup_set_fingerprint_override(bool on, uint64_t fp);
+/* The extension dedup's job fingerprint (lengths, h0 and every byte of both sequences), as
+ * the dedup wrapper computes it. Exposed for test/unit/test_bandedswa_lane_indep.cpp; not
+ * called by the aligner. */
+uint64_t bsw_job_fingerprint(const uint8_t *target, int len1, const uint8_t *query, int len2, int h0);
 
 static void mem_mark_primary_se_core(const mem_opt_t *opt, int n, mem_alnreg_t *a, int_v *z);
 
@@ -981,8 +1271,8 @@ static inline int mem_reg2sam_emits_region(const mem_opt_t *opt, const mem_alnre
 }
 
 /* ONLY work after mem_mark_primary_se(); out_hn may be NULL.
- * `meth_orig_query` is forwarded to mem_reg2aln for each XA sub-entry so they
- * regenerate under the same NM/MD policy as the primary record (see
+ * `meth_orig_query` is forwarded to mem_reg2aln_core for each XA sub-entry so
+ * they regenerate under the same NM policy as the primary record (see
  * mem_reg2aln). NULL (the default) keeps the legacy literal regen.
  * `want0`/`want1`: when want0 >= 0, only the XA strings of primaries want0 and
  * want1 are built (the others stay NULL); the hit counts in *out_hn still cover
@@ -993,6 +1283,13 @@ char **mem_gen_alt(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac
                    const mem_alnreg_v *a, int l_query, const char *query,
                    int **out_hn, const char *meth_orig_query = NULL,
                    int want0 = -1, int want1 = -1, bool emitted_only = false);
+/* Primary k's hit count from the array mem_gen_alt stored in *out_hn. The array is
+ * NULL when no region of the read belongs to an XA group; every count is then 0.
+ * Under -a (MEM_F_ALL) mem_gen_alt is not called and the array is NULL too, but
+ * there HN:i is absent (-1), not 0: every caller tests MEM_F_ALL first, as the emit
+ * sites in mem_reg2sam_anchored and mem_pe_emit do. (Folding that test in here
+ * changed mem_pe_emit's code, so it stays at the call sites.) */
+static inline int mem_gen_alt_hn(const int *hn, int k) { return hn ? hn[k] : 0; }
 /* Per-thread count of XA hits whose global alignment mem_gen_alt took from an
  * earlier duplicate hit of the same read (mem_core_key) instead of computing it.
  * Nothing in the aligner reads it: it lets the unit tests see that reuse happened,
@@ -1030,12 +1327,14 @@ int mem_kernel2_core(FMI_search *fmi, const mem_opt_t *opt,
                      /* --alt-project primary: alt_oa[0, nseq), parallel to
                       * regs, receives each read's OA:Z candidate; NULL in
                       * every other mode. */
-                     mem_alnreg_t *alt_oa = NULL);
+                     mem_alnreg_t *alt_oa = NULL,
+                     /* Projection/blind: source snapshots, parallel to regs. */
+                     mem_alnreg_v *alt_src = NULL);
 
 void* _mm_realloc(void *ptr, int64_t csize, int64_t nsize, int16_t dsize);
 
-/* Sentinel returned by seqbuf_grow_capacity() when the doubled capacity could
- * no longer be addressed by an int32 offset. */
+/* Sentinel returned by seqbuf_grow_capacity() and seqbuf_grow_capacity_to() when
+ * the grown capacity could no longer be addressed by an int32 offset. */
 #define SEQBUF_CAPACITY_OVERFLOW ((int64_t)-1)
 
 /* Double a seqBuf* capacity, refusing to exceed the int32 offset range.
@@ -1054,6 +1353,28 @@ static inline int64_t seqbuf_grow_capacity(int64_t current) {
     if (current > ((int64_t)INT32_MAX) / 2) return SEQBUF_CAPACITY_OVERFLOW;
     return current * 2;
 }
+
+/* Grow a seqBuf* capacity to at least `need` bytes for mate rescue staging: double, but let the
+ * step that would pass INT32_MAX stop at INT32_MAX, so the buffer can use the whole int32 offset
+ * range. seqbuf_grow_capacity stops one doubling short of it (at 2^30 from the power-of-two
+ * initial sizes), which halves what the buffer can hold. A `current` of 0 or less doubles from 1,
+ * so the loop always ends. Returns SEQBUF_CAPACITY_OVERFLOW only when `need` exceeds INT32_MAX:
+ * no int32 offset can then address the data. */
+static inline int64_t seqbuf_grow_capacity_to(int64_t current, int64_t need) {
+    if (need > (int64_t)INT32_MAX) return SEQBUF_CAPACITY_OVERFLOW;
+    int64_t cap = current > 0 ? current : 1;
+    while (cap < need)
+        cap = cap > (int64_t)INT32_MAX / 2 ? (int64_t)INT32_MAX : cap * 2;
+    return cap;
+}
+
+/* Most MiB of windows of more than INT16_MAX rows a rescue round may stage for the batched kernels
+ * (BWA3_RESCUE_LONG_STAGE_MB clamps to it). With seqbuf_grow_capacity_to, the staging buffer can
+ * reach INT32_MAX bytes, so a round that stages this much of long windows still has more than the
+ * 1 GiB that the rescue windows of a round could use before long windows were batched. */
+#define RESCUE_LONG_STAGE_MB_MAX 1023
+static_assert(((int64_t)RESCUE_LONG_STAGE_MB_MAX << 20) + ((int64_t)1 << 30) <= (int64_t)INT32_MAX,
+              "the long-window staging budget must leave the round's other windows 1 GiB of int32 offsets");
 
 /* Report an unrepresentable seqBuf* growth and abort.
  *
@@ -1179,6 +1500,21 @@ static inline uint64_t mem_pair_tie_key(uint64_t y, int id)
     return y ^ (uint64_t)(int64_t)(int32_t)((uint32_t)id << 8);
 }
 
+/* Whether a mate-rescue Smith-Waterman result becomes a region: its score
+ * reaches min_seed_len, it is not empty (score > 0), and its query span lies in
+ * the l_ms-base read (qb is -1 when ksw computed no start). The score > 0 term
+ * is implied by the first for any min_seed_len >= 1, which the -k parser
+ * enforces; it keeps an empty score-0 hit (tb = 0, te = -1), which would become
+ * a zero-length region that mem_reg2aln cannot give a CIGAR, out of the region
+ * list should min_seed_len ever be 0. That can still happen: mem_opt_t is
+ * public, and a library caller sets min_seed_len after mem_opt_init without
+ * passing the parser, so the guard sits here, on the one path that turns a hit
+ * into a region, rather than in the parser alone. */
+static inline bool matesw_hit_usable(const kswr_t &aln, int min_seed_len, int l_ms)
+{
+    return aln.score >= min_seed_len && aln.score > 0 && aln.qb >= 0 && aln.qe < l_ms;
+}
+
 int mem_sam_pe_batch(const mem_opt_t *opt, mem_cache *mmc,
                      int64_t &pcnt, int64_t &pcnt8, kswr_t *aln,
                      int32_t, int32_t, int tid);
@@ -1190,13 +1526,71 @@ int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                           int32_t &gcnt, int tid,
                           /* --alt-project primary: the pair's two OA:Z
                            * candidates (see mem_reg2sam); NULL otherwise. */
-                          const mem_alnreg_t *oa = NULL);
+                          const mem_alnreg_t *oa = NULL,
+                          /* The chunk's deferred pairs (mem_pe_lazy_begin); NULL outside a
+                           * lazy chunk, where no region can hold a pending csub. */
+                          struct mem_pe_lazy_t *lazy = NULL,
+                          /* Adjacent preprojection snapshots, parallel to a[2].
+                           * Either owned/nonempty slot requires the paired source shadow. */
+                          const mem_alnreg_v *sources = NULL);
+
+/* Lazy rescue score2 (rescue_band.h, RescueBandBatch::set_lazy): on for a chunk run between
+ * mem_pe_lazy_begin and mem_pe_lazy_flush (worker_sam's), unless --meth, BWA3_RESCUE_LAZY=0, or
+ * --alt-project with BWAMEM3_ALT_PROJECT_TRACE set. Any other caller of mem_sam_pe_batch_pre /
+ * mem_sam_pe_batch / mem_sam_pe_batch_post or mem_pair_resolve_batch_post gets eager score2: no region it sees holds
+ * a pending csub, and it need not pass a lazy object. --meth must stay off: mem_pe_lazy_flush
+ * recomputes score2 with kswv at the run's scoring, not the conversion matrix a --meth parent was
+ * banded under, and its score/te/qe cross-check aborts on the mismatch once --meth parents are
+ * banded. --alt-project may run lazy: the lift runs before rescue (mem_alt_project, per end) and
+ * reads no csub, and the one emit side effect outside the records, the --alt-project primary
+ * demoted-end count, is undone for a discarded first emit (mem_alt_primary_demoted_unmark). Only
+ * its debug trace stays eager: it prints each pair's raw csub and would trace a redone pair twice.
+ * test/regression/rescue_lazy_identity.sh pins the identities and the gates. */
+bool mem_pe_lazy_on(const mem_opt_t *opt);
+/* The pairs of one worker_sam chunk whose emit read a pending csub: their regions as they were
+ * before primary marking, and the regids read. There is one per thread, a thread-local singleton:
+ * mem_pe_lazy_begin returns it and the other mem_pe_lazy_* calls are handed it (only
+ * mem_pe_lazy_post_begin asserts that), while mem_sam_pe_batch_pre (whether to plan lazily) and
+ * mem_csub_note (a pending read) read the calling thread's directly, as they take no lazy object. So whether a call sees a lazy chunk is
+ * per-thread state that mem_pe_lazy_begin sets and mem_pe_lazy_flush clears, not an argument. */
+struct mem_pe_lazy_t;
+/* Begin a lazy chunk on this thread: returns the thread's mem_pe_lazy_t, which the chunk's
+ * mem_sam_pe_batch_post calls take, or NULL when mem_pe_lazy_on is false (then nothing is armed).
+ * Call it before the chunk's first mem_sam_pe_batch_pre, and mem_pe_lazy_flush after its last
+ * mem_sam_pe_batch_post (that disarms). */
+struct mem_pe_lazy_t *mem_pe_lazy_begin(const mem_opt_t *opt);
+/* Whether this thread is inside a lazy chunk (mem_pe_lazy_begin .. mem_pe_lazy_flush). */
+bool mem_pe_lazy_armed();
+/* Test hook: the regids of the pending csub reads this thread has noted (mem_csub_note) since its
+ * last mem_pe_lazy_flush, *n of them, in note order. Valid until the next note or flush. */
+const int32_t *mem_pe_lazy_noted(size_t *n);
+/* Turn on inline reads for the rest of the lazy chunk lz (unless BWA3_RESCUE_LAZY_INLINE=0): a
+ * pending csub read then returns its score2, computed on the spot from the chunk's staged job,
+ * instead of being noted for a redo. Call after mem_sam_pe_batch (aln holds its pcnt results) and
+ * before the chunk's first mem_sam_pe_batch_post; aln and the staging buffers must stay live until
+ * mem_pe_lazy_flush, which turns it off. */
+void mem_pe_lazy_post_begin(struct mem_pe_lazy_t *lz, const mem_opt_t *opt, mem_cache *mmc, int tid,
+                            const kswr_t *aln, int64_t pcnt);
+/* End the lazy chunk mem_pe_lazy_begin began. Under the default inline reads nothing was deferred,
+ * so it only disarms. With BWA3_RESCUE_LAZY_INLINE=0 (the snapshot-and-redo fallback) it first
+ * computes the noted score2 values on the staged rescue windows, which the chunk's buffers still
+ * hold (kswv pass 0, or the scalar ksw_align2 forward pass for a flush of fewer than
+ * BWA3_RESCUE_LAZY_SCALAR jobs), then redoes every deferred pair's pairing and emit with them.
+ * Call after the chunk's last mem_sam_pe_batch_post, with the chunk's aln (pcnt jobs) and staging
+ * buffers still live. */
+void mem_pe_lazy_flush(struct mem_pe_lazy_t *lz, const mem_opt_t *opt, const bntseq_t *bns,
+                       const uint8_t *pac, const mem_pestat_t pes[4], mem_cache *mmc, int tid,
+                       const kswr_t *aln, int64_t pcnt, int32_t maxRefLen, int32_t maxQerLen);
 
 /* The resolve half of mem_sam_pe_batch_post (rescue via mem_matesw_batch_post
  * over the kswv results, mem_mark_primary_se, PRIMARY5, mem_seed_capped_sub,
  * mem_pair, is_multi, q_pe/q_se, secondary_all switch) with emission left to the
- * caller. mem_sam_pe_batch_post itself calls this for its resolve half, so this
- * is the shipped path -- not a separate copy. Byte-identical to the former
+ * caller. mem_sam_pe_batch_post runs the same two halves (mem_pe_rescue_apply,
+ * mem_pe_pair_finish) directly, with its lazy score2 snapshot between them, so
+ * this is the shipped code -- not a separate copy -- but it has no lazy emit.
+ * Outside a lazy chunk (mem_pe_lazy_begin), which is how an external caller
+ * runs it, every rescue score2 is computed eagerly; inside one it aborts if the
+ * rescue half leaves a score2 pending. Byte-identical to the former
  * scalar mem_pair_resolve in non-meth mode; under --meth the PE MAPQ follows the
  * current hardened path (folds each end's second-best SE hit into the pair
  * MAPQ), so it differs from the removed scalar resolver there. Call after
@@ -1205,7 +1599,7 @@ int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
  * unchanged since mem_sam_pe_batch_pre: like the gar slots, the per-anchor
  * rescue skip sets _pre recorded (mem_cache::rescue_skip_set) are read back
  * here, and they are those of the mate lists _pre saw. The same holds for
- * mem_sam_pe_batch_post, which calls this.
+ * mem_sam_pe_batch_post.
  *
  * Out-param contract: n_pri[] is ALWAYS set. q_se[] is written ONLY when
  * *paired_out == 1. z[] is valid ONLY when *paired_out == 1; mem_pair may
@@ -1215,26 +1609,67 @@ int mem_sam_pe_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
  * paired alignment was preferred; on *paired_out == 0 it is partial (0x1 only)
  * and the caller owns the proper-pair 0x2 FLAG bit itself (emission-side), as
  * mem_sam_pe does. Returns the mate-rescue hit count. */
+/* --meth-mapq conversion-blind: the pairing decision a mirror-free run would make for one pair,
+ * from mem_pair_resolve_batch_post to emission (mem_meth_blind_pe_cap in bwamem_pair.cpp). A caller
+ * of mem_pair_resolve_batch_post that emits its own records must pass one under conversion-blind
+ * and cap each end itself; without it the decision is the scoring one. The regions live in
+ * thread-local storage, valid until the thread's next pair resolution. Sources
+ * are the adjacent snapshots passed to mem_sam_pe_batch_post; a projection pair
+ * must supply blind even when the caller emits outside the built-in writer. */
+struct mem_meth_blind_pe_t {
+    int on;           // the shadow ran (else no end is capped)
+    int paired;       // the shadow paired the ends: z[] and q[] are set
+    int placement_matching; // independently projected arrays: match loci, never original indices
+    int n_pri[2], z[2], q[2];
+    mem_alnreg_v a[2];
+    /* each end's regions as the real decision has them, by index: a shadow region's dedup_re_rank
+     * (a scratch field) indexes it here, since a rescore can move its span */
+    const mem_alnreg_t *orig[2];
+};
+/* Required for every external resolve/emission consumer; each end matches its
+ * own emitted locus. pair=false selects surviving single-end supplementary caps. */
+int mem_meth_blind_pe_cap(const mem_opt_t *opt, const mem_meth_blind_pe_t *blind,
+                          int end, const mem_alnreg_t *real, bool pair = true);
 int mem_pair_resolve_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                                 const uint8_t *pac, const mem_pestat_t pes[4],
                                 uint64_t id, bseq1_t s[2], mem_alnreg_v a[2],
                                 kswr_t **myaln, mem_cache *mmc, int32_t &gcnt, int tid,
                                 int n_pri[2], int z[2], int q_se[2],
-                                int *extra_flag_out, int *paired_out);
+                                int *extra_flag_out, int *paired_out,
+                                mem_meth_blind_pe_t *blind = NULL,
+                                const mem_alnreg_v *sources = NULL);
 
-/* Caller-owned state of one mate-rescue alnreg vector across
- * mem_matesw_batch_post calls: `fixpoint` = 1 when the vector, apart from
- * `pushed`, is exactly the output of a dedup that reported a fixed point
- * (mem_dedup_only_fixpoint); `pushed` = index of the one record added since,
- * or -1 for none; `tie_free` = 1 when the vector, apart from `pushed`, is the
- * output of a fast mem_dedup_only_insert1 (so no two records tie on
- * (score, rb, qb)), which that function maintains itself. Start at {0, -1, 0};
- * reset it if the vector is modified elsewhere. */
+/* Caller-owned state of one mate-rescue alnreg vector `ma` across mem_matesw_batch_post calls,
+ * kept by mem_rescue_list_insert / mem_rescue_list_dedup / mem_rescue_list_finish (bwamem.cpp has
+ * the argument). Start at MEM_RESCUE_DEDUP_STATE_INIT; run mem_rescue_list_finish before anything
+ * else reads or edits the vector.
+ *  - `settled`: repeating the dedup-only pass on ma, with its `pending` hits put in by-score order,
+ *    would change nothing but the perf-only dedup_re_rank, so the pass may be skipped;
+ *  - `ins_ok`: also every record of ma is clean and no two are redundant, so a hit that is
+ *    redundant with none of them may be appended without a pass;
+ *  - `dirty`: a hit was placed that only a full pass can settle;
+ *  - `pending`: hits appended at the tail of ma since it was last in by-score order;
+ *  - `n_check`: hits checked against ma since its last full pass (its index is built from the
+ *    second on), and `ix` that index (NULL: none).
+ *
+ * The index is one object per thread (bwamem.cpp, mem_rescue_settled_ix_tls), not per state: a
+ * state holds it from its first build (a second settled check) until a refused insert (which any
+ * full pass on that list follows; the pass's own drop is defensive) or mem_rescue_list_finish,
+ * which drop it. So only one state per thread may be between a build and that drop at a time: a
+ * second state that built the index then would overwrite the first's, which would then answer its
+ * overlap checks from the other list. Drive one list to
+ * mem_rescue_list_finish before starting the next, as mem_matesw_batch_post's caller does; a build
+ * while another state holds the index aborts. */
+struct mem_rescue_settled_ix;
 typedef struct {
-    int fixpoint;
-    int pushed;
-    int tie_free;
+    int settled;
+    int ins_ok;
+    int dirty;
+    int pending;
+    int n_check;
+    struct mem_rescue_settled_ix *ix;
 } mem_rescue_dedup_state_t;
+#define MEM_RESCUE_DEDUP_STATE_INIT {0, 0, 0, 0, 0, NULL}
 
 /* The rb values of the regions one mem_matesw_batch_post call pushed into `ma` (at most one per
  * orientation), for a caller that keeps a sorted copy of ma's rb values across calls
@@ -1250,14 +1685,28 @@ typedef struct {
  * that also reports whether its output is a fixed point (src/bwamem.cpp has
  * the argument). */
 int mem_dedup_only_fixpoint(const mem_opt_t *opt, int n, mem_alnreg_t *a, int *fixpoint_out);
-/* mem_dedup_only_fixpoint when a[0, n) is a fixed-point output plus the one new
- * record a[pos], in O(n) where that is provably exact (src/bwamem.cpp). */
-/* `tie_free` (in/out, may be NULL) carries "the list without a[pos] is this
- * function's fast-path output" across calls. Precondition: pass *tie_free = 1
- * only for exactly such a list. It is set to 1 on return iff this call took
- * the fast path. */
-int mem_dedup_only_insert1(const mem_opt_t *opt, int n, mem_alnreg_t *a, int pos,
-                           int *tie_free, int *fixpoint_out, int *fast_out);
+/* The mate-rescue list steps of mem_matesw_batch_post on `ma` under state `ds` (NULL: no state,
+ * every insert placed by score and every dedup run in full). Together they leave ma, after
+ * mem_rescue_list_finish, byte-identical to inserting each hit at mem_rescue_insert_pos and running
+ * mem_sort_dedup_patch(opt, 0, 0, 0, ...) after each orientation, apart from the perf-only
+ * dedup_re_rank (bwamem.cpp has the argument).
+ *
+ * mem_rescue_list_insert adds rescued region b: appended at the tail when ds->ins_ok and
+ * mem_rescue_settled_check proves the next full pass would only place it (2), else put in by-score
+ * order and placed by score for that pass (1 when a check refused it, 0 when none ran). The check
+ * goes through an index of ma from the second check on a list of at least `index_min_regs`
+ * regions (INT_MAX: always scan). */
+int mem_rescue_list_insert(const mem_opt_t *opt, mem_alnreg_v *ma, const mem_alnreg_t *b,
+                           mem_rescue_dedup_state_t *ds, int index_min_regs);
+/* The dedup after an orientation that ran: skipped when ds says it is a no-op (returns 0), else the
+ * full dedup-only pass (returns 1). */
+int mem_rescue_list_dedup(const mem_opt_t *opt, mem_alnreg_v *ma, mem_rescue_dedup_state_t *ds);
+/* Put the pending hits in by-score order and drop the index. */
+void mem_rescue_list_finish(mem_alnreg_v *ma, mem_rescue_dedup_state_t *ds);
+
+/* Move the `pending` records at the tail of a[0, n) into the by-score order (alnreg_slt) of the
+ * sorted records before them. All (score, rb, qb) keys must be distinct. */
+void mem_rescue_settle_order(int n, mem_alnreg_t *a, int pending);
 
 /* Where mem_matesw_batch_post inserts a rescued region into the mate's
  * by-score list a[0, n): before the first record with a strictly lower score,
@@ -1271,8 +1720,9 @@ static inline int mem_rescue_insert_pos(const mem_alnreg_t *a, int n, int score)
 
 /* `dedup_state`, if non-NULL, tracks `ma` across calls (see
  * mem_rescue_dedup_state_t) so the post-rescue dedup can be skipped when it is
- * provably a no-op, or done in O(n) for a single new record. NULL dedups
- * unconditionally. Output is byte-identical either way. */
+ * provably a no-op, and a hit that provably only adds a record is appended
+ * without one (mem_rescue_list_insert). NULL dedups unconditionally. Output is
+ * byte-identical either way once the caller runs mem_rescue_list_finish. */
 int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
                           const uint8_t *pac, const mem_pestat_t pes[4],
                           const mem_alnreg_t *a, int l_ms, const uint8_t *ms,
@@ -1289,6 +1739,8 @@ int mem_matesw_batch_post(const mem_opt_t *opt, const bntseq_t *bns,
  * Align a batch of sequences and generate the alignments in the SAM format
  *
  * This routine requires $seqs[i].{l_seq,seq,name} and write $seqs[i].sam.
+ * $seqs[i].seq must be ASCII (seq_packed != BSEQ_SEQ_PACKED): a read that
+ * bseq_read_fast_ex packed must be unpacked first, as mem's pipeline does.
  * Note that $seqs[i].sam may consist of several SAM lines if the
  * corresponding sequence has multiple primary hits.
  *
@@ -1393,26 +1845,22 @@ void mem_pair_and_emit_cohort(mem_opt_t *opt, int64_t n_processed,
  *
  * `want_md` 0 builds no MD string: the returned cigar holds only the n_cigar
  * ops, so the result must not be passed to anything that reads MD after them
- * (mem_aln2sam). NM, the CIGAR and everything else are unchanged. Used for the
- * XA hits in mem_gen_alt, which read only the CIGAR and NM. `want_md` 1 (the
+ * (mem_aln2sam). NM, the CIGAR and everything else are unchanged. Only the unit
+ * tests pass 0 (the XA entries take mem_reg2aln_core's ops instead); the
+ * parameter stays because dropping it changes this function's code. `want_md` 1 (the
  * default) asks for the MD that `opt->md_mode` selects, which under --md none
  * is no MD at all: whether MD bytes follow the ops is recorded nowhere in the
  * returned aln, so a writer must test the same `opt->md_mode != MEM_MD_NONE`
  * before reading them, as mem_aln2sam, mem_aln_to_bam and meth_mem_aln_to_bam
  * do.
  *
- * `reuse` and `made` (want_md 0 only) let mem_gen_alt compute the global alignment
- * of duplicate hits once: the CIGAR ops and NM before the end-deletion squeeze and
- * the clips, keyed by mem_core_key. With `reuse` they are taken from it instead of
- * computed; it must be what this region computes (an equal key). With `made` the
- * computed ops are appended to *made and the NM stored in *made_NM. Everything after
- * that step runs as usual. */
-typedef struct { const uint32_t *cigar; int n_cigar, NM; } mem_cigar_core_t;
+ * `mapq_override` supplies the final MAPQ for a mapped record when nonnegative,
+ * avoiding the SE estimate when the caller already resolved paired MAPQ.
+ * The default (-1) computes MAPQ normally; unmapped records retain MAPQ 0. */
 mem_aln_t mem_reg2aln(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac,
                       int l_seq, const char *seq, const mem_alnreg_t *ar,
                       const char *meth_orig_query = NULL, int want_md = 1,
-                      const mem_cigar_core_t *reuse = NULL,
-                      std::vector<uint32_t> *made = NULL, int *made_NM = NULL);
+                      int mapq_override = -1);
 
 /* What the global alignment of a region (its CIGAR ops and NM, see mem_reg2aln)
  * depends on besides the read and `opt`: two regions of one read with equal keys
@@ -1422,6 +1870,18 @@ typedef struct { int qb, qe, rev, truesc, w, hyp, alt_bw; int64_t rlen, fb; } me
 int mem_core_key(const bntseq_t *bns, const mem_alnreg_t *ar, mem_core_key_t *k);
 int mem_core_key_equal(const bntseq_t *bns, const uint8_t *pac, const mem_core_key_t *x,
                        const mem_core_key_t *y);
+/* The global alignment step of mem_reg2aln alone, with no MD: appends region ar's
+ * CIGAR ops (before the end-deletion squeeze and the clips) to *ops and returns
+ * its NM. mem_gen_alt computes it once per mem_core_key for the XA hits
+ * (mem_reg2xa_append). */
+int mem_reg2aln_core(const mem_opt_t *opt, const bntseq_t *bns, const uint8_t *pac, int l_query,
+                     const char *query, const mem_alnreg_t *ar, const char *meth_orig_query,
+                     std::vector<uint32_t> *ops);
+/* Append region ar's XA (or, under -u, XB) entry to *xs from its global-alignment
+ * ops and NM (mem_reg2aln_core, or a reused equal-key result): the bytes
+ * mem_gen_alt used to write from mem_reg2aln's mem_aln_t, without building one. */
+void mem_reg2xa_append(const mem_opt_t *opt, const bntseq_t *bns, int l_query, const mem_alnreg_t *ar,
+                       const uint32_t *ops, int n_ops, int NM, kstring_t *xs);
 
 
 /**

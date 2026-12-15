@@ -40,6 +40,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <getopt.h>
 #include <cmath>      /* std::isfinite: reject non-finite -I insert-size values */
 #include <sys/stat.h> /* stat(): the pre-load input existence check */
+#include <time.h>     /* monotonic deadline and relative sleep on early-error cleanup */
 #include <memory>     /* std::unique_ptr: the --alt-project table */
 #include <errno.h>    /* errno/ERANGE: strtoll validation of the INT options */
 #include <unistd.h>   /* access(): --compat's "you passed a file" diagnostic */
@@ -51,18 +52,76 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "read_memo.h"
 #include "FMI_search.h"
 #include "bam_writer.h"
+#include "hts_output_errno.h" /* bwa_output_strerror */
+#include "bam_threads_default.h"
 #include "meth_bam.h"
 #include "meth_opts.h"
 #include "meth_xm.h"   /* meth_chem_t for --meth=emseq|taps|5base */
 #include "stage_prof.h"
 #include "seed_order.h"
 #include "kstring.h"   /* kstring_t/kputs: the --compat divergence-guard flag list */
+#include "mimalloc_env.h" /* bwa3_mi_batch_purge_arm / _collect: set by main.cpp in a mimalloc build */
+#include "rescue_env.h"    /* bwa3_env_int_strict: BWA3_BATCH_PURGE */
+/* Per-batch release of freed heap pages (aarch64 small-reference pooling).
+ *
+ * `mem` never purges by default (mem_set_mimalloc_defaults in main.cpp): the allocator keeps every
+ * page it has freed, so the next batch reuses them without page faults. Under the aarch64
+ * small-reference pooling rule (mem_xbatch_arm_smallref) an align item is XBATCH_ARM_SMALLREF_EXT
+ * blocks of 1024 reads, and the same live data spreads over more of mimalloc's arena: on chr21
+ * pairs peak RSS grew by 0.1-0.35 GB with no more live memory. Returning the freed ranges every
+ * BATCH_PURGE_ARM_SMALLREF_EVERY batches gives that back for a little system time (re-faults).
+ *
+ * mem_batch_purge_setup makes frees mark their ranges for purging with a delay that never expires
+ * (under mimalloc's default -1 nothing is marked); mem_batch_purge returns the marked ranges,
+ * process-wide, after every Nth write step. An explicit MIMALLOC_PURGE_DELAY or MIMALLOC_RESET_DELAY,
+ * in any case, wins, as in main.cpp; so does mimalloc not overriding malloc. BWA3_BATCH_PURGE=N sets N
+ * for any input (0: never); an explicit N that does not take effect is reported. Output does not change.
+ * The mimalloc calls themselves are in main.cpp, behind the two hooks below, so libbwa.a never
+ * references the mimalloc API: test binaries link it without mimalloc (some interpose calloc). */
+const char *(*bwa3_mi_batch_purge_arm)(void) = NULL;   /* NULL: not mimalloc, or not overriding malloc */
+void (*bwa3_mi_batch_purge_collect)(void) = NULL;
+static long g_batch_purge_every = 0;   /* 0: off; N: after every Nth batch */
+
+static void mem_batch_purge_setup(bool pooled)
+{
+    g_batch_purge_every = 0;   /* off unless armed below: a setup never inherits an earlier one's N */
+    const char *e = getenv("BWA3_BATCH_PURGE");
+    bool bad = false;   /* strict (rescue_env.h): a digit first, the whole string, no overflow */
+    const long every = (long) bwa3_env_int_strict(e, 0, LONG_MAX, pooled ? BATCH_PURGE_ARM_SMALLREF_EVERY : 0,
+                                                  &bad);
+    if (bad) err_fatal(__func__, "BWA3_BATCH_PURGE must be a non-negative integer, got '%s'", e);
+    const bool user = e != NULL && *e != '\0' && every > 0;   /* explicit: say so when it is not applied */
+#ifdef USE_MIMALLOC
+    /* main.cpp's arm hook returns NULL once frees mark their pages for purging, else why it did
+     * not; it stays NULL where mimalloc is linked but not overriding malloc */
+    const char *why = every == 0 ? "" : bwa3_mi_batch_purge_arm == NULL ? "mimalloc is not overriding malloc"
+        : bwa3_mi_batch_purge_arm();
+    if (why != NULL) {
+        if (user) fprintf(stderr, "[M::%s] BWA3_BATCH_PURGE=%s not applied: %s\n", __func__, e, why);
+        return;
+    }
+    g_batch_purge_every = every;
+    fprintf(stderr, "[M::%s] returning freed heap pages to the OS every %ld batch(es)\n", __func__, every);
+#else
+    if (user) fprintf(stderr, "[W::%s] BWA3_BATCH_PURGE=%s has no effect: this build does not use mimalloc\n", __func__, e);
+#endif
+}
+
+static inline void mem_batch_purge(void)
+{
+#ifdef USE_MIMALLOC
+    static long n = 0;   /* write steps run one at a time, in order; armed only with both hooks set */
+    if (g_batch_purge_every > 0 && ++n % g_batch_purge_every == 0) bwa3_mi_batch_purge_collect();
+#endif
+}
 #include "version.h"
 #include <sys/resource.h>
 #include "bwa_shm.h"
 #include "bwa_hugepages.h"
 #include "fast_reader_bseq.h"
+#include "read_pack.h"   /* reads held two bits a base (BWA3_READS_2BIT) */
 #include "rescue_band.h"
+#include "simd_dispatch.h" /* bwa3_kswv_set_ref_len: the AVX2 kswv two-row default */
 #include "alt_lift.h"   /* --alt-project */
 
 /* --cohort-slices / BWA_MEM3_COHORT_SLICES. Named here rather than repeated at
@@ -105,8 +164,9 @@ static const int64_t cohort_ramp_first_default = 16000000;
  * implementation each removes both failure modes.
  *
  * Both return 0 on success and -1 on rejection, leaving *out untouched, so the
- * caller keeps its own choice of fatal (CLI, nothing loaded yet) versus warn
- * and carry on (env, index already read). */
+ * caller keeps its own choice of fatal (the CLI options) versus warn and carry
+ * on (the environment variables, where the documented default still applies).
+ * Both are parsed before the index load. */
 
 /* Reject unless `s` is a complete decimal integer within [min, max]. */
 static int parse_bounded_i64(const char *s, int64_t min, int64_t max, int64_t *out)
@@ -281,6 +341,12 @@ int HTStatus()
 // allocation sequence instead of re-implementing it and drifting out of sync.
 void worker_alloc(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nthreads)
 {
+    worker_alloc_ref(opt, w, nreads, nthreads, 0);
+}
+
+void worker_alloc_ref(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nthreads,
+                      int64_t l_pac)
+{
     /* Exported entry point (library consumers build a worker_t through it),
      * so opt is caller input rather than something this file constructs, and
      * it is dereferenced throughout. Keep the NULL check live in every build.
@@ -302,12 +368,14 @@ void worker_alloc(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nth
     // paired call and the per-thread loops can never walk past the slots
     // populated here.
     w.nthreads = nthreads;
+    w.nreads = nreads;
 
     int32_t memSize = nreads;
 
     /* Mem allocation section for core kernels */
     w.regs = NULL; w.chain_scratch = NULL; w.seed_scratch = NULL;
     w.alt_oa = NULL;  /* --alt-project primary only; grows with regs */
+    w.alt_src = NULL; /* projection/blind only; grows with regs */
     w.memo = NULL;   /* [dedup-reads] armed per-chunk by mem_process_seqs when the
                       * controller latches ON; NULL elsewhere (unarmed = no memo) */
     w.emit_prefix = NULL; w.emit_prefix_ctx = NULL;   /* no output streaming
@@ -333,6 +401,11 @@ void worker_alloc(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nth
             w.alt_oa = (mem_alnreg_t *) calloc(memSize, sizeof(mem_alnreg_t));
             xassert(w.alt_oa != NULL, "out of memory: w.alt_oa");
         }
+        if (opt->alt_lift && meth_mapq_conversion_blind(opt)) {
+            w.alt_src = (mem_alnreg_v *) calloc(memSize, sizeof(mem_alnreg_v));
+            xassert(w.alt_src != NULL, "out of memory: w.alt_src");
+            mem_meth_project_account_slots(0, memSize);
+        }
     }
 
     /* chain_scratch / seed_scratch are PER-THREAD scratch, not per-read arrays.
@@ -343,9 +416,9 @@ void worker_alloc(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nth
      * in the item before returning, so both buffers are dead the moment a work
      * item ends and a thread can reuse its own window for the next item.
      *
-     * kt_for dispatches items of at most BATCH_SIZE reads and never hands the
-     * same tid to two concurrent invocations, so nthreads windows of BATCH_SIZE
-     * entries each is exactly sufficient.
+     * kt_for dispatches align items of at most xbatch_ext * BATCH_SIZE reads and
+     * never hands the same tid to two concurrent invocations, so nthreads windows
+     * of xbatch_ext * BATCH_SIZE entries each are exactly sufficient (see below).
      *
      * At -t 64 and the default -K this takes seed_scratch from 13.1 GB to 67 MB
      * and chain_scratch from 204.8 MB to 1.0 MB. The old sizing came off the
@@ -356,13 +429,25 @@ void worker_alloc(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nth
      *
      * Those new figures are for BATCH_SIZE 512; arm64 uses 1024, so double them
      * there (134 MB / 2.1 MB). The old figures do not depend on BATCH_SIZE.
-     *
      * Both are sized from nthreads, so PIPE-F24's memSize == 0 deferral does not
      * apply to them: that exists so an nreads-shaped buffer is not sized before
      * the read count is known, and neither of these is nreads-shaped any more.
      * They are allocated unconditionally, and the reallocation in kt_pipeline
-     * step 1 correspondingly regrows only regs. */
-    const int64_t scratch_reads = (int64_t) nthreads * BATCH_SIZE;
+     * step 1 correspondingly regrows only regs.
+     *
+     * Under cross-item extension pooling (XBATCH_MAX in macro.h) an align item
+     * is up to xbatch_ext blocks of BATCH_SIZE reads, each seeded into its own
+     * BATCH_SIZE seed window, so each thread owns xbatch_ext windows. */
+    w.xbatch_ext = mem_xbatch_ext((opt->flag & MEM_F_PE) != 0, l_pac, opt->meth_mode != 0);
+    w.xbatch_sam = mem_xbatch_sam_default((opt->flag & MEM_F_PE) != 0, l_pac, opt->meth_mode != 0);
+    /* The process-wide batch purge: a run's worker only (memoryAlloc; l_pac 0 is library worker_alloc). */
+#if defined(__aarch64__) && defined(__linux__)
+    if (l_pac > 0) mem_batch_purge_setup(w.xbatch_ext > 1 && mem_xbatch_arm_smallref((opt->flag & MEM_F_PE) != 0, l_pac, opt->meth_mode != 0));
+#else
+    if (l_pac > 0) mem_batch_purge_setup(false);
+#endif
+    if (l_pac > 0) bwa3_kswv_set_ref_len(l_pac); // the AVX2 kswv two-row default depends on it on Intel
+    const int64_t scratch_reads = (int64_t) nthreads * BATCH_SIZE * w.xbatch_ext;
     w.chain_scratch = (mem_chain_v*) malloc (scratch_reads * sizeof(mem_chain_v));
     w.seed_scratch  = (mem_seed_t *) calloc(scratch_reads * AVG_SEEDS_PER_READ,
                                             sizeof(mem_seed_t));
@@ -370,7 +455,7 @@ void worker_alloc(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nth
     xassert(w.seed_scratch  != NULL, "out of memory: w.seed_scratch");
     xassert(w.chain_scratch != NULL, "out of memory: w.chain_scratch");
 
-    /* Size of ONE thread's seed window. */
+    /* Size of ONE seed window (one block of BATCH_SIZE reads). */
     w.seed_scratch_size = BATCH_SIZE * AVG_SEEDS_PER_READ;
 
     /*** printing ***/
@@ -390,10 +475,11 @@ void worker_alloc(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nth
 
     /* SWA mem allocation.
      *
-     * These are a STARTING size, not a bound: seqBufRef/Qer double via
-     * seqbuf_grow_capacity() and the seqPairArrays realloc on demand, both in
-     * mem_chain2aln_across_reads_V2 and the batched mate-rescue path. So the
-     * only thing the initial value buys is avoiding a few early reallocs.
+     * These are a STARTING size, not a bound: seqBufRef/Qer double on demand
+     * (seqbuf_grow_capacity() in mem_chain2aln_across_reads_V2;
+     * seqbuf_grow_capacity_to() in the batched mate-rescue path, which may take
+     * the last step to INT32_MAX) and the seqPairArrays realloc on demand. So
+     * the only thing the initial value buys is avoiding a few early reallocs.
      *
      * It used to start at BATCH_SIZE * SEEDS_PER_READ. SEEDS_PER_READ is 500 --
      * a worst-case seeds-per-read bound -- but these arrays hold extension
@@ -432,8 +518,9 @@ void worker_alloc(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nth
         w.mmc.seqPairArrayLeft128[l]  = (SeqPair *) malloc((wsize + MAX_LINE_LEN)* sizeof(SeqPair));
         w.mmc.seqPairArrayRight128[l] = (SeqPair *) malloc((wsize + MAX_LINE_LEN)* sizeof(SeqPair));
         w.mmc.wsize[l] = wsize;
-        w.mmc.rescue_narrow_off[l] = NULL;   // grown on demand by mem_matesw_batch_pre
+        w.mmc.rescue_narrow[l] = NULL;   // grown on demand by mem_matesw_batch_pre
         w.mmc.rescue_narrow_cap[l] = 0;
+        w.mmc.rescue_meth_narrowed[l] = 0;
         w.mmc.rescue_skip_set[l] = NULL;     // grown on demand by mem_matesw_batch_pre
         w.mmc.rescue_skip_set_cap[l] = 0;
         w.mmc.rescue_band[l] = NULL;         // created on demand by mem_matesw_batch_pre
@@ -450,26 +537,23 @@ void worker_alloc(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nth
     fprintf(stderr, "2. Memory pre-allocation for BSW: %0.4lf MB\n", allocMem/1e6);
 
     // SMEM buffers (matchArray / min_intv_ar / query_pos_ar / enc_qdb / rid)
-    // and the lockstep-batch slot buffers are sized from the observed max
-    // read length on each batch in mem_collect_smem; they're NULL here and
-    // grow on first use. `lim` is still a fixed BATCH_SIZE+32 allocation
-    // because its size does not depend on read length.
+    // are sized per block in mem_kernel1_core (mem_seed_scratch_reserve), with
+    // matchArray grown further in mem_collect_smem. They're NULL here and grow
+    // on first use. `lim` is still a fixed allocation (BATCH_SIZE *
+    // xbatch_ext + 32) because its size does not depend on read length.
     for (int l=0; l<nthreads; l++)
     {
         w.mmc.wsize_mem[l]     = 0;
-        w.mmc.wsize_mem_s[l]   = 0;
-        w.mmc.wsize_mem_r[l]   = 0;
+        w.mmc.wsize_seed_ar[l] = 0;
         w.mmc.wsize_qdb[l]     = 0;
         w.mmc.matchArray[l]    = NULL;
         w.mmc.min_intv_ar[l]   = NULL;
         w.mmc.query_pos_ar[l]  = NULL;
         w.mmc.enc_qdb[l]       = NULL;
         w.mmc.rid[l]           = NULL;
-        w.mmc.lim[l]           = (int32_t *) _mm_malloc((BATCH_SIZE + 32) * sizeof(int32_t), 64);
-
-        w.mmc.lockstep_prev[l]      = NULL;
-        w.mmc.lockstep_match_buf[l] = NULL;
-        w.mmc.lockstep_buf_cap[l]   = 0;
+        /* Indexed by the extension's read slot, so sized for a whole align item. */
+        w.mmc.lim[l]           = (int32_t *) _mm_malloc(((int64_t) BATCH_SIZE * w.xbatch_ext + 32) * sizeof(int32_t), 64);
+        xassert(w.mmc.lim[l] != NULL, "out of memory: w.mmc.lim[l]");
 
         w.mmc.smem_sort_scratch[l].cnt    = NULL;
         w.mmc.smem_sort_scratch[l].cntCap = 0;
@@ -479,9 +563,9 @@ void worker_alloc(const mem_opt_t *opt, worker_t &w, int32_t nreads, int32_t nth
         w.mmc.smem_sort_scratch[l].pairsCap = 0;
     }
 
-    allocMem = nthreads * (BATCH_SIZE + 32) * sizeof(int32_t);
+    allocMem = nthreads * ((int64_t) BATCH_SIZE * w.xbatch_ext + 32) * sizeof(int32_t);
     fprintf(stderr, "3. Memory pre-allocation for BWT (lazy SMEM buffers, %ld B fixed): %0.4lf MB\n",
-            (long)(nthreads * (BATCH_SIZE + 32) * sizeof(int32_t)), allocMem/1e6);
+            (long) allocMem, allocMem/1e6);
     fprintf(stderr, "------------------------------------------\n");
 }
 
@@ -499,6 +583,13 @@ void worker_free(worker_t &w, int32_t nthreads)
     free(w.regs);
     free(w.alt_oa);
     w.alt_oa = NULL;
+    if (w.alt_src) {
+        for (int i = 0; i < w.nreads; ++i) mem_meth_project_release(&w.alt_src[i]);
+        free(w.alt_src);
+        w.alt_src = NULL;
+        mem_meth_project_account_slots(w.nreads, 0);
+        mem_meth_project_trace_stats();
+    }
     free(w.seed_scratch);
 
     for(int l=0; l<nthreads; l++) {
@@ -510,7 +601,7 @@ void worker_free(worker_t &w, int32_t nthreads)
 
     for(int l=0; l<nthreads; l++) {
         free(w.mmc.seqPairArrayAux[l]);
-        free(w.mmc.rescue_narrow_off[l]);
+        free(w.mmc.rescue_narrow[l]);
         free(w.mmc.rescue_skip_set[l]);
         rescue_band_batch_free(w.mmc.rescue_band[l]);
         free(w.mmc.seqPairArrayLeft128[l]);
@@ -521,26 +612,15 @@ void worker_free(worker_t &w, int32_t nthreads)
     // workers that never ran a batch leave them as NULL. _mm_free / free
     // are both well-defined on NULL.
     for(int l=0; l<nthreads; l++) {
-        _mm_free(w.mmc.matchArray[l]);
-        free(w.mmc.min_intv_ar[l]);
-        free(w.mmc.query_pos_ar[l]);
-        free(w.mmc.enc_qdb[l]);
-        free(w.mmc.rid[l]);
+        mem_seed_scratch_free(&w.mmc, l);
         _mm_free(w.mmc.lim[l]);
-
-        _mm_free(w.mmc.lockstep_prev[l]);
-        _mm_free(w.mmc.lockstep_match_buf[l]);
-
-        _mm_free(w.mmc.smem_sort_scratch[l].cnt);
-        _mm_free(w.mmc.smem_sort_scratch[l].tmp);
-        _mm_free(w.mmc.smem_sort_scratch[l].pairs);
     }
 }
 
 // Back-compat wrapper used by the bwa-mem3 pipeline.
 void memoryAlloc(ktp_aux_t *aux, worker_t &w, int32_t nreads, int32_t nthreads)
 {
-    worker_alloc(aux->opt, w, nreads, nthreads);
+    worker_alloc_ref(aux->opt, w, nreads, nthreads, aux->fmi->idx->bns->l_pac);
 }
 
 /* Copy the compute step's --profile counters out of the per-thread kt_for
@@ -570,43 +650,6 @@ static void sp_harvest_proc(prof_chunk_t *p, double sp_p0)
                  ? g_ktfor.proc_cpu - g_ktfor.encode : NAN;
 }
 
-/* The write step's per-record calls for SAM text output (its non-BAM,
- * non---meth branch), shared with stream_emit_prefix so an early-written record
- * goes through exactly the same calls. */
-static void write_sam_text(FILE *fp, bseq1_t *s)
-{
-    if (s->sam) {
-#ifndef DISABLE_OUTPUT
-        fputs(s->sam, fp);
-#else
-        (void) fp;
-#endif
-    }
-    /* meth_mode populates bams[] regardless of writer state; under
-     * DISABLE_OUTPUT both writers are forced NULL and we land here, so the
-     * per-record bam1_t allocations would otherwise leak (only the pointer
-     * array is freed, by release_read_record). Profile-build only, but it
-     * skews the very Maximum RSS that bench/run.sh records. */
-    for (int j = 0; j < s->n_bams; ++j)
-        bam_writer_free((struct bam1_t *)s->bams[j]);
-}
-
-/* The write step's per-record calls for (non---meth) --bam output, shared with
- * stream_emit_prefix so an early-written record goes through exactly the same
- * calls. */
-static void write_bam_records(struct bam_writer_s *bw, bseq1_t *s)
-{
-    for (int j = 0; j < s->n_bams; ++j) {
-#ifndef DISABLE_OUTPUT
-        if (bam_writer_write(bw, (struct bam1_t *)s->bams[j]) < 0)
-            err_fatal(__func__, "failed to write BAM record");
-#else
-        (void) bw;
-#endif
-        bam_writer_free((struct bam1_t *)s->bams[j]);
-    }
-}
-
 /* Free one written record's per-read allocations. PIPE-F6: name/seq/qual are
  * carved from the item's read_arena, which the write step frees once -- do NOT
  * free them here. comment stays heap-owned (see the reader / --meth notes), and
@@ -619,12 +662,174 @@ static void release_read_record(bseq1_t *s)
     free(s->bams);
 }
 
+/* Free what a SAM-text record carries besides its text. meth_mode populates
+ * bams[] regardless of writer state; under DISABLE_OUTPUT both writers are
+ * forced NULL and the records land on the SAM-text path, so the per-record
+ * bam1_t allocations would otherwise leak (only the pointer array is freed, by
+ * release_read_record). Profile-build only, but it skews the very Maximum RSS
+ * that bench/run.sh records. */
+static inline void sam_text_free_bams(bseq1_t *s)
+{
+    for (int j = 0; j < s->n_bams; ++j)
+        bam_writer_free((struct bam1_t *)s->bams[j]);
+}
+
+/* A record's length: l_sam, or strlen when the producer did not record it. */
+static inline size_t sam_text_len(const bseq1_t *s)
+{
+    return s->l_sam != 0 ? (size_t) s->l_sam : strlen(s->sam);
+}
+
+#ifndef DISABLE_OUTPUT
+/* glibc's fwrite_unlocked and ferror_unlocked skip the per-call FILE lock; the
+ * caller holds it (flockfile) for the whole range. Elsewhere plain fwrite and
+ * ferror under the same lock. */
+#ifdef __GLIBC__
+#define SAM_TEXT_FWRITE fwrite_unlocked
+#define SAM_TEXT_FERROR ferror_unlocked
+#else
+#define SAM_TEXT_FWRITE fwrite
+#define SAM_TEXT_FERROR ferror
+#endif
+
+/* The SAM text output's name for write_sam_text_range's error message: the -o
+ * path, or "-" for stdout. Set once in main_mem before the first record. */
+static const char *g_sam_out_name = "-";
+#endif
+
+/* The SAM-text write of reads [st, ed) of seqs, in order, then their release
+ * (release_read_record), shared by the write step and stream_emit_prefix so an
+ * early-written record goes out exactly the same way. Each record is written
+ * with its known length (l_sam) into the FILE buffer, so no record is
+ * strlen'd, and the FILE lock is taken once per range rather than once per
+ * record. Same bytes in the same order to the same FILE, through the same
+ * buffer (mem_set_sam_out_buffer), so output and write(2) sizes are unchanged,
+ * for every record without a NUL byte: fputs, which this replaced (as in bwa and
+ * bwa-mem2), stopped at one, while a NUL carried from a read's raw QUAL is now
+ * written with the rest of its record (docs/src/whats-different/equivalence.md).
+ * A failed or short write is fatal, and so is a stream error set by a write
+ * that returned its full length (glibc's line-buffered fwrite can report all
+ * bytes taken while its flush hit EFBIG, and the later flush and close then
+ * succeed): the range is checked with ferror before the lock is released.
+ * Returns the bytes written.
+ *
+ * Writing the records straight from their own buffers (writev) was measured
+ * and rejected: it saves the copy into the FILE buffer but the kernel's
+ * per-segment cost on ~300-byte records more than doubled system time. */
+static long write_sam_text_range(FILE *fp, bseq1_t *seqs, int st, int ed)
+{
+    long total = 0;
+#ifndef DISABLE_OUTPUT
+    flockfile(fp);
+#else
+    (void) fp;
+#endif
+    for (int i = st; i < ed; ++i) {
+        bseq1_t *s = &seqs[i];
+        if (s->sam) {
+            const size_t l = sam_text_len(s);
+#ifndef DISABLE_OUTPUT
+            if (SAM_TEXT_FWRITE(s->sam, 1, l, fp) != l) {
+                const int e = errno;
+                funlockfile(fp);
+                err_fatal(__func__, "failed to write SAM output '%s': %s", g_sam_out_name, strerror(e));
+            }
+#endif
+            total += (long) l;
+        }
+        sam_text_free_bams(s);
+        release_read_record(s);
+    }
+#ifndef DISABLE_OUTPUT
+    if (SAM_TEXT_FERROR(fp)) {
+        const int e = errno;
+        funlockfile(fp);
+        err_fatal(__func__, "failed to write SAM output '%s': %s", g_sam_out_name, strerror(e));
+    }
+    funlockfile(fp);
+#endif
+    return total;
+}
+
+/* SAM text output buffer. Records go out one fwrite per read (write_sam_text_range), from the stream
+ * (stream_emit_prefix, on the process-step thread) and from the write step.
+ * With the C library's default buffer (st_blksize, 4 KiB for a file or pipe)
+ * every 4 KiB is a write(2), and the streamer, a single thread, falls behind
+ * the worker_sam pass: the records it has not written by the end of the pass
+ * stay in memory until the next write step, which is what sets peak RSS on a
+ * short-read run. A larger buffer makes the streamer write the same bytes in
+ * fewer system calls, so it keeps up with more of the pass.
+ *
+ * MEM_SAM_OUT_BUFFER_DEFAULT bytes, or BWA_MEM3_OUT_BUFFER: 0 keeps the C
+ * library's buffer, otherwise MEM_SAM_OUT_BUFFER_MIN..MEM_SAM_OUT_BUFFER_MAX
+ * bytes. Anything else is reported on stderr and the default kept, as for
+ * BWA_MEM3_STREAM_OUTPUT (never a silent clamp). A terminal keeps
+ * its line buffering. Output is byte-identical: the same bytes in the same order
+ * to the same FILE; only the size of each write(2) changes. Must run before the
+ * first write to fp (setvbuf); the buffer lives for the rest of the process,
+ * past the fclose of an -o file and the exit-time flush of stdout. */
+#ifndef DISABLE_OUTPUT
+#define MEM_SAM_OUT_BUFFER_DEFAULT (1L << 20)
+#define MEM_SAM_OUT_BUFFER_MIN     4096L
+#define MEM_SAM_OUT_BUFFER_MAX     (1L << 28)
+
+/* The buffer size BWA_MEM3_OUT_BUFFER asks for (0: keep the library's own), read and
+ * reported once per process. */
+static long mem_sam_out_buffer_bytes(void)
+{
+    static long cached = -1;
+    if (cached >= 0) return cached;
+    long n = MEM_SAM_OUT_BUFFER_DEFAULT;
+    const char *e = getenv("BWA_MEM3_OUT_BUFFER");
+    if (e && *e) {
+        int64_t v = 0;
+        if (parse_bounded_i64(e, 0, MEM_SAM_OUT_BUFFER_MAX, &v) != 0
+            || (v != 0 && v < MEM_SAM_OUT_BUFFER_MIN))
+            fprintf(stderr, "WARNING: BWA_MEM3_OUT_BUFFER='%s' is not 0 or a byte count in %ld..%ld; "
+                            "ignoring it and using %ld\n",
+                    e, MEM_SAM_OUT_BUFFER_MIN, MEM_SAM_OUT_BUFFER_MAX, MEM_SAM_OUT_BUFFER_DEFAULT);
+        else
+            n = (long) v;
+    }
+    cached = n;
+    return n;
+}
+
+static void mem_set_sam_out_buffer(FILE *fp)
+{
+    static char *buf = NULL;   /* reachable for the life of the process */
+    const long n = mem_sam_out_buffer_bytes();
+    if (n == 0 || buf != NULL || isatty(fileno(fp))) return;
+    buf = (char *) malloc((size_t) n);
+    if (buf == NULL) return;                /* keep the default buffer */
+    if (setvbuf(fp, buf, _IOFBF, (size_t) n) != 0) { free(buf); buf = NULL; }
+}
+#endif
+
+/* The write step's per-record calls for (non---meth) --bam output, shared with
+ * stream_emit_prefix so an early-written record goes through exactly the same
+ * calls. */
+static void write_bam_records(struct bam_writer_s *bw, bseq1_t *s)
+{
+    for (int j = 0; j < s->n_bams; ++j) {
+#ifndef DISABLE_OUTPUT
+        errno = 0;
+        if (bam_writer_write(bw, (struct bam1_t *)s->bams[j]) < 0)
+            err_fatal(__func__, "failed to write BAM record: %s",
+                      bwa_output_errno() ? strerror(bwa_output_errno()) : "write error");
+#else
+        (void) bw;
+#endif
+        bam_writer_free((struct bam1_t *)s->bams[j]);
+    }
+}
+
 /* Output streaming (SAM text: every item; --bam=0: the last item only, see
  * stream_item). Without it an item's records are all written by its write
  * step, after the process step's last kt_for pass (worker_sam) has finished
  * every read. Earlier items' writes overlap the next item's compute, but the
  * last item's write overlaps nothing, so every run ends with one item's worth
- * of single-threaded fputs, paced by whatever reads the output (all of the
+ * of single-threaded record writes, paced by whatever reads the output (all of the
  * output, for a one-batch input). With it, the process-step thread -- which
  * otherwise only waits while the pool runs worker_sam -- writes each finished
  * work item's records as soon as that item and every earlier one are done
@@ -664,10 +869,13 @@ static int stream_emit_prefix(void *ctx_, int st, int ed)
     }
     xassert(st == c->ret->n_streamed, "stream_emit_prefix: reads offered out of order");
     struct bam_writer_s *const bw = c->aux->bam_writer;
-    for (int i = st; i < ed; ++i) {
-        if (bw != NULL) write_bam_records(bw, &c->seqs[i]);
-        else            write_sam_text(c->aux->fp, &c->seqs[i]);
-        release_read_record(&c->seqs[i]);
+    if (bw != NULL) {
+        for (int i = st; i < ed; ++i) {
+            write_bam_records(bw, &c->seqs[i]);
+            release_read_record(&c->seqs[i]);
+        }
+    } else {
+        write_sam_text_range(c->aux->fp, c->seqs, st, ed);
     }
     c->ret->n_streamed = ed;
     return 1;
@@ -696,12 +904,381 @@ static void stream_disarm(worker_t &w)
     w.emit_prefix_ctx = NULL;
 }
 
-ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, worker_t &w)
-{
-    ktp_aux_t *aux = (ktp_aux_t*) shared;
-    ktp_data_t *ret = (ktp_data_t*) data;
+/* main_mem's query inputs, opened by mem_open_inputs. MEM_IN_OPEN1 also
+ * covers a gzdopen failure on the first file (--legacy-reader), which gets the
+ * same message; MEM_IN_GZ2 is that failure on the second file, whose message
+ * differs from MEM_IN_OPEN2's. */
+enum { MEM_IN_OK = 0, MEM_IN_OPEN1, MEM_IN_READER1, MEM_IN_OPEN2, MEM_IN_READER2, MEM_IN_GZ2 };
 
-    if (step == 0)
+typedef struct {
+    ktp_aux_t  *aux;
+    const char *fn1, *fn2;     /* the query files; fn2 NULL when there is one */
+    void       *ko, *ko2;
+    gzFile      fp, fp2;       /* --legacy-reader only */
+    int         err;           /* MEM_IN_*: which step failed */
+    const char *fr_err;        /* the fast reader's reason, for MEM_IN_READER1/2 */
+    int         pe_ignored;    /* -p with a second file: it is ignored */
+    int         bgzf_threads;  /* BGZF decode workers a file (bgzf_decode_threads) */
+    int         bgzf_started[2];   /* workers each reader started (-v 4 report) */
+} mem_inputs_t;
+
+/* Open the query files and their readers into aux, and set MEM_F_PE for a
+ * second file. On a failure everything opened here is closed again and err
+ * names the step; the caller reports it. It may run on the prefetch thread
+ * while the index loads, so it leaves the error and the -p warning to the
+ * caller, which prints them after the load, where main_mem always printed
+ * them. The prefetch thread runs it only for local files and stdin
+ * (preread_eligible), whose open neither prints nor starts a process. */
+static void mem_open_inputs_raw(mem_inputs_t *in);
+
+/* Worker threads, per input file, that inflate BGZF blocks for the fast
+ * reader (fast_reader_set_threads). Up to -t 16 the reader keeps up on one
+ * thread, so it stays serial; above that each file gets -t/16 divided by the
+ * number of files, rounded up (at least 1, since -t/16 is then at least 1),
+ * and at most 4 (on Graviton 4, 4 workers read a BGZF file as fast as the same
+ * reads as plain text). Pure, declared in fastmap.h for its unit test. */
+int bgzf_decode_threads_default(int n_threads, int n_files)
+{
+    if (n_threads <= 16 || n_files < 1) return 0;
+    const int dflt = (n_threads / 16 + n_files - 1) / n_files;
+    return dflt > 4 ? 4 : dflt;   /* 4 workers reach plain-text read speed */
+}
+
+/* bgzf_decode_threads_default, unless BWA_MEM3_BGZF_THREADS=N sets the
+ * per-file count instead (0 keeps the serial reader): digits only, from 0 to
+ * FAST_READER_MAX_THREADS (bwa3_env_int_strict); any other value is reported
+ * on stderr and the default kept. Output is the same either way. main_mem
+ * calls this before the inputs are opened, so the warning is printed on its
+ * thread, not on the prefetch thread. */
+static int bgzf_decode_threads(int n_threads, int n_files)
+{
+    const int dflt = bgzf_decode_threads_default(n_threads, n_files);
+    const char *e = getenv("BWA_MEM3_BGZF_THREADS");
+    bool bad = false;
+    const int v = (int)bwa3_env_int_strict(e, 0, FAST_READER_MAX_THREADS, dflt, &bad);
+    if (bad)
+        fprintf(stderr, "WARNING: BWA_MEM3_BGZF_THREADS='%s' is not a number from 0 to %d; ignoring it and using %d\n",
+                e, FAST_READER_MAX_THREADS, dflt);
+    return v;
+}
+
+/* Start each fast reader's BGZF decode workers (in->bgzf_threads), once both
+ * files are open, so a `<cmd` input's fork never runs beside the workers. */
+static void mem_start_bgzf_workers(mem_inputs_t *in)
+{
+    ktp_aux_t *aux = in->aux;
+    if (in->err != MEM_IN_OK || aux->legacy_reader || in->bgzf_threads <= 0) return;
+    in->bgzf_started[0] = fast_reader_set_threads(aux->fr1, in->bgzf_threads);
+    if (aux->fr2) in->bgzf_started[1] = fast_reader_set_threads(aux->fr2, in->bgzf_threads);
+}
+
+/* Open the inputs (mem_open_inputs_raw), then start their BGZF decode
+ * workers. The prefetch thread runs the two steps itself, publishing the open
+ * between them (preread_main). */
+static void mem_open_inputs(mem_inputs_t *in)
+{
+    mem_open_inputs_raw(in);
+    mem_start_bgzf_workers(in);
+}
+
+static void mem_open_inputs_raw(mem_inputs_t *in)
+{
+    ktp_aux_t *aux = in->aux;
+    int fd = -1, fd2 = -1;
+    in->ko = kopen(in->fn1, &fd);
+    if (in->ko == 0) { in->err = MEM_IN_OPEN1; return; }
+    if (aux->legacy_reader) {
+        in->fp = gzdopen(fd, "r");
+        if (in->fp == NULL) {
+            close(fd);   // gzdopen failed, so nothing else owns fd; kclose does not close it
+            kclose(in->ko);
+            in->err = MEM_IN_OPEN1;
+            return;
+        }
+        aux->ks = kseq_init(in->fp);
+    } else {
+        aux->fr1 = fast_reader_dopen(fd, &in->fr_err);
+        if (aux->fr1 == NULL) {
+            kclose(in->ko);
+            in->err = MEM_IN_READER1;
+            return;
+        }
+        aux->frks = fast_kseq_init(aux->fr1);
+    }
+
+    // PAIRED_END
+    /* Handling Paired-end reads */
+    aux->ks2 = 0;
+    if (in->fn2 == NULL) return;
+    if (aux->opt->flag & MEM_F_PE) { in->pe_ignored = 1; return; }
+    in->ko2 = kopen(in->fn2, &fd2);
+    if (in->ko2 == 0) {
+        // kclose(ko) below owns and frees the handle; a free(ko) here
+        // would make that a use-after-free + double free.
+        if (aux->legacy_reader) { err_gzclose(in->fp); kseq_destroy(aux->ks); }
+        else { fast_kseq_destroy(aux->frks); fast_reader_close(aux->fr1); }
+        kclose(in->ko);
+        in->err = MEM_IN_OPEN2;
+        return;
+    }
+    if (aux->legacy_reader) {
+        in->fp2 = gzdopen(fd2, "r");
+        if (in->fp2 == NULL) {
+            err_gzclose(in->fp); kseq_destroy(aux->ks);
+            kclose(in->ko);
+            close(fd2);   // gzdopen failed, so nothing else owns fd2; kclose does not close it
+            kclose(in->ko2);
+            in->err = MEM_IN_GZ2;
+            return;
+        }
+        aux->ks2 = kseq_init(in->fp2);
+    } else {
+        aux->fr2 = fast_reader_dopen(fd2, &in->fr_err);
+        if (aux->fr2 == NULL) {
+            fast_kseq_destroy(aux->frks); fast_reader_close(aux->fr1);
+            kclose(in->ko); kclose(in->ko2);
+            in->err = MEM_IN_READER2;
+            return;
+        }
+        aux->frks2 = fast_kseq_init(aux->fr2);
+    }
+    aux->opt->flag |= MEM_F_PE;
+}
+
+/* Whether the inputs mem_open_inputs would open can be opened on the
+ * prefetch thread: every one is a local path or stdin ("-"). A `<cmd` input's
+ * open forks a producer, which then must not outlive a run that fails during
+ * the load, and a URL's open prints its own lookup and connect errors; both
+ * are opened after the load, as before. The second input counts only when it
+ * is opened (not under -p). */
+static int preread_eligible(const mem_inputs_t *in)
+{
+    if (!kopen_is_local_path(in->fn1) && strcmp(in->fn1, "-") != 0) return 0;
+    if (in->fn2 != NULL && !(in->aux->opt->flag & MEM_F_PE)
+        && !kopen_is_local_path(in->fn2) && strcmp(in->fn2, "-") != 0) return 0;
+    return 1;
+}
+
+/* First-slice prefetch. main_mem fixes task_size and the cohort-slice settings
+ * before it loads the index, then opens the inputs and runs the first read
+ * step on a helper thread (preread_main) while the index loads. Where that
+ * read would slow the load or overlap nothing (preread_hold_default: by default
+ * an x86-64 host that caps the load at 8 workers, and any host whose index is
+ * staged in shared memory), the thread still opens the inputs during the load
+ * but holds the read until main_mem says the load is over (preread_go), so the
+ * read overlaps the pipeline's set-up instead. After the load
+ * it waits only for the open (preread_wait_open), where it used to open the
+ * inputs itself, and the pipeline adopts the thread as its worker 0
+ * (preread_adopt), so the output checks, the header and the pipeline's set-up
+ * do not wait for input any longer than they did. Opening and reading use only
+ * the options, the readers and those settings: main_mem sets them all before
+ * the thread starts and does not change them until the pipeline adopts it,
+ * and the thread is the readers' only user until then, so the slice is the
+ * one the pipeline would have read itself: same request, same boundary, same
+ * order. The
+ * pipeline's first read step returns it (preread_take). That call is the first
+ * step-0 call of the run: worker 0 takes step 0 first, and step 0 runs one
+ * worker at a time (ktp_worker).
+ *
+ * Everything else the read step does is put off to preread_take, so that what
+ * a run prints, writes and exits with is unchanged:
+ *  - its stderr lines (the read step's own and bseq_read_fast's warnings) are
+ *    held back on a bseq_diag_t and printed there, in order;
+ *  - a malformed first record does not exit during the index load, before the
+ *    SAM header is written: bseq_read_fast holds the error back and returns no
+ *    reads, and preread_take raises it with the same message;
+ *  - the read-memo pre-pass on a whole first cohort (an input that fits in the
+ *    first slice) runs there, on the pipeline thread, as before. Its module map
+ *    is a C++ static, and when the index load or a later setup step fails the
+ *    main thread calls exit() while this thread may still be running (or
+ *    blocked on a quiet stdin; preread_discard); the thread must not touch
+ *    anything exit() tears down.
+ * Only the fast reader reads ahead, and only from local files and stdin
+ * (preread_eligible): --legacy-reader's reader prints and exits on its own, so
+ * with it there is no prefetch, and main_mem opens the inputs after the load
+ * and the pipeline reads the first slice, as before. */
+typedef struct {
+    mem_inputs_t *in;
+    ktp_data_t   *ret;      /* the first read step's item; NULL at clean EOF */
+    bseq_diag_t   diag;     /* its stderr lines and any input error, held back */
+    int           memo;     /* the read-memo pre-pass is due on ret */
+    int           pending;  /* the read step ran, and ret is not yet handed to
+                             * the pipeline; read only after the join */
+    pthread_t     tid;
+    int           started;  /* the thread runs, or has not been joined yet */
+    int           opened;   /* mem_open_inputs_raw returned (g_preread_mu) */
+    int           workers;  /* and the BGZF decode workers were started, so
+                             * in->bgzf_started is final (g_preread_mu) */
+    int           done;     /* the read is over (g_preread_mu) */
+    /* After the read the thread waits (g_preread_mu) to be adopted as the
+     * pipeline's worker 0 (preread_adopt: it then runs adopt_fn(adopt_arg)
+     * and the pipeline joins it) or released (preread_join: it returns).
+     * Its allocator heap holds the first slice, so it stays alive as a
+     * pipeline thread that frees and reuses that memory, as a pipeline
+     * reader would; a thread that exits leaves its heap's pages behind. */
+    void       *(*adopt_fn)(void *);
+    void         *adopt_arg;
+    int           release;
+    /* The read waits for the index load (preread_hold): the thread opens the
+     * inputs at once, then reads only when main_mem says the load is over
+     * (preread_go, `go`, g_preread_mu), so the read overlaps the pipeline's
+     * set-up and not the load. A release that comes first skips the read. */
+    int           hold;
+    int           hold_shm; /* the default held it: the index is staged in shm */
+    int           go;
+} preread_t;
+
+/* ---- Reads held two bits a base (read_pack.h) ------------------------------
+ * The reader packs every read of only uppercase A/C/G/T; step 1 unpacks a
+ * slice's packed reads into aux->seq_unpack_arena before anything reads their
+ * bases, and frees that arena once the cohort's records are built. So a batch
+ * waiting for step 1, and one being written, hold a quarter of a byte a base
+ * for those reads instead of a byte.
+ *
+ * The unpack runs on the step-1 pool in two passes over groups of reads: count
+ * each group's bytes, prefix-sum the groups (serial, one entry per group), then
+ * unpack each group into its own range of one buffer. */
+enum { SEQ_UNPACK_GROUP = 256 };
+
+typedef struct {
+    bseq1_t *seqs;
+    int      n;
+    int64_t *off;     /* per group: bytes, then (after the prefix sum) offset */
+    char    *buf;
+} seq_unpack_ctx_t;
+
+static void seq_unpack_count(void *data, int g0, int ng, int /*tid*/)
+{
+    seq_unpack_ctx_t *c = (seq_unpack_ctx_t *) data;
+    for (int g = g0; g < g0 + ng; ++g) {
+        const int e = (g + 1) * SEQ_UNPACK_GROUP < c->n ? (g + 1) * SEQ_UNPACK_GROUP : c->n;
+        int64_t bytes = 0;
+        for (int i = g * SEQ_UNPACK_GROUP; i < e; ++i)
+            if (c->seqs[i].seq_packed == BSEQ_SEQ_PACKED) bytes += (int64_t) c->seqs[i].l_seq + 1;
+        c->off[g] = bytes;
+    }
+}
+
+static void seq_unpack_fill(void *data, int g0, int ng, int /*tid*/)
+{
+    seq_unpack_ctx_t *c = (seq_unpack_ctx_t *) data;
+    for (int g = g0; g < g0 + ng; ++g) {
+        const int e = (g + 1) * SEQ_UNPACK_GROUP < c->n ? (g + 1) * SEQ_UNPACK_GROUP : c->n;
+        char *dst = c->buf + c->off[g];
+        for (int i = g * SEQ_UNPACK_GROUP; i < e; ++i) {
+            bseq1_t *s = &c->seqs[i];
+            if (s->seq_packed != BSEQ_SEQ_PACKED) continue;
+            read_unpack_acgt((const uint8_t *) s->seq, (size_t) s->l_seq, dst);
+            s->seq = dst;
+            s->seq_packed = BSEQ_SEQ_UNPACKED;
+            dst += (size_t) s->l_seq + 1;
+        }
+    }
+}
+
+/* n_threads: the step-1 pool's size (worker_t.nthreads), so these passes reuse
+ * the pool kt_for runs mem_process_seqs on rather than resizing it. */
+static void seq_unpack_slice(ktp_aux_t *aux, bseq1_t *seqs, int n, int n_threads)
+{
+    if (!aux->pack_reads || aux->legacy_reader || n <= 0) return;
+    const int ng = (n + SEQ_UNPACK_GROUP - 1) / SEQ_UNPACK_GROUP;
+    seq_unpack_ctx_t c = { seqs, n, NULL, NULL };
+    c.off = (int64_t *) malloc((size_t) ng * sizeof(int64_t));
+    if (c.off == NULL) err_fatal(__func__, "failed to allocate %d unpack offsets", ng);
+    kt_for_nt_b(seq_unpack_count, &c, ng, n_threads, 8);
+    int64_t total = 0;
+    for (int g = 0; g < ng; ++g) {
+        const int64_t b = c.off[g];
+        c.off[g] = total;
+        total += b;
+    }
+    if (total > 0) {
+        if (aux->seq_unpack_arena == NULL) aux->seq_unpack_arena = read_arena_create();
+        c.buf = (char *) read_arena_alloc(aux->seq_unpack_arena, (size_t) total);
+        kt_for_nt_b(seq_unpack_fill, &c, ng, n_threads, 8);
+    }
+    free(c.off);
+}
+
+/* --meth SAM text: format a batch's records on the step-1 pool.
+ *
+ * The --meth records are bam1_t, which the write step used to hand to htslib
+ * one at a time (sam_write1 formats each to text on that one thread). On a
+ * 16-thread run that serial formatting outlasted the next batch's compute, so
+ * the workers idled about half of the run. Here the batch is cut into the
+ * write step's QNAME groups (the same rule: under paired-end input two adjacent
+ * reads with one name), and each group's records are formatted to text in
+ * parallel (meth_bam_format_group: QC-fail propagation, then sam_format1 +
+ * '\n' per record, in record order). The write step then writes the text in
+ * read order. Byte-identical: the same records, the same text, the same order;
+ * only the thread that formats them changes. */
+typedef struct {
+    bseq1_t                 *seqs;
+    const int               *gst;   /* group g is reads [gst[g], gst[g+1]) */
+    const meth_bam_writer_t *bw;
+} meth_fmt_ctx_t;
+
+static void meth_fmt_groups(void *data, int g0, int ng, int /*tid*/)
+{
+    meth_fmt_ctx_t *c = (meth_fmt_ctx_t *) data;
+    for (int g = g0; g < g0 + ng; ++g)
+        if (meth_bam_format_group(c->bw, &c->seqs[c->gst[g]], c->gst[g + 1] - c->gst[g]) < 0)
+            err_fatal(__func__, "failed to format meth SAM record for read \"%s\"",
+                      c->seqs[c->gst[g]].name);
+}
+
+static void meth_preformat_item(ktp_aux_t *aux, bseq1_t *seqs, int n, int n_threads)
+{
+    if (n <= 0) return;
+    const int pe = (aux->opt->flag & MEM_F_PE) != 0;
+    int *gst = (int *) malloc(((size_t) n + 1) * sizeof(int));
+    if (gst == NULL) err_fatal(__func__, "failed to allocate %d meth group starts", n + 1);
+    int ng = 0;
+    for (int i = 0; i < n; ) {
+        gst[ng++] = i;
+        i += (pe && i + 1 < n && strcmp(seqs[i].name, seqs[i + 1].name) == 0) ? 2 : 1;
+    }
+    gst[ng] = n;
+    meth_fmt_ctx_t c = { seqs, gst, g_meth_bam_writer };
+    kt_for_nt_b(meth_fmt_groups, &c, ng, n_threads, 64);
+    free(gst);
+}
+
+/* Free the cohort's unpacked bases once its records are built. A read marked
+ * BSEQ_SEQ_UNPACKED keeps a dangling seq from here on; nothing reads it (the
+ * write step reads only sam/bams, see its read_arena_destroy). Not walked to
+ * NULL the pointers: that would be one more pass over the cohort, and a pool
+ * pass here would also replace mem_process_seqs' as the one --profile's
+ * balance stats describe. */
+static void seq_unpack_release(ktp_aux_t *aux)
+{
+    read_arena_destroy(aux->seq_unpack_arena);
+    aux->seq_unpack_arena = NULL;
+}
+
+/* BWA3_READS_2BIT: 1 packs, 0 holds every read as ASCII; unset or empty takes
+ * the default, 0 on every architecture. Packing lowers peak RSS by 0.04-0.21
+ * GB but costs CPU: 0.1-1.2% on x86, and 0.1-0.2% on Graviton 4 (arm64), where
+ * it saved 0.3-0.7% of peak RSS. Any other value is reported and the default
+ * kept, so a typo cannot silently pick a path. */
+#define MEM_READS_2BIT_DEFAULT 0
+static int mem_reads_2bit_enabled(void)
+{
+    const char *e = getenv("BWA3_READS_2BIT");
+    const int pin = bwa3_env_pin01_parse(e);
+    if (pin >= 0) return pin;
+    if (pin == -2) fprintf(stderr, "[W::bwa-mem3] ignoring BWA3_READS_2BIT=%s (expected 0 or 1)\n", e);
+    return MEM_READS_2BIT_DEFAULT;
+}
+
+/* The pipeline's read step (step 0): read the next slice, or the next whole
+ * cohort, into a new item. With pr (the first-slice prefetch, on its thread,
+ * with pr->diag installed), a held-back input error abandons the read (NULL)
+ * and the read-memo pre-pass is left to preread_take (pr->memo). Its stderr
+ * lines go through bseq_diag_printf, which prints them at once on the
+ * pipeline's threads. */
+static ktp_data_t *kt_read_step(ktp_aux_t *aux, preread_t *pr)
+{
     {
         ktp_data_t *ret = (ktp_data_t *) calloc(1, sizeof(ktp_data_t));
         xassert(ret != NULL, "out of memory: ret");
@@ -831,7 +1408,13 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
         ret->read_arena = aux->cohort_arena;
         ret->seqs = aux->legacy_reader
             ? bseq_read_orig(slice_target, &ret->n_seqs, aux->ks, aux->ks2, &sz, &ret->read_arena)
-            : bseq_read_fast(slice_target, &ret->n_seqs, aux->frks, aux->frks2, &sz, &ret->read_arena, aux->copy_comment);
+            : bseq_read_fast_ex(slice_target, &ret->n_seqs, aux->frks, aux->frks2, &sz, &ret->read_arena, aux->copy_comment,
+                                aux->pack_reads);
+        if (pr != NULL && pr->diag.fatal) {
+            /* A malformed record, held back: preread_take raises it. */
+            free(ret);
+            return NULL;
+        }
         aux->cohort_arena = ret->read_arena;
 
         /* A short read means the input ran out, which ends the cohort early. */
@@ -843,7 +1426,19 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
          * only step 0 touches it: step 0 and step 1 run concurrently on different
          * items, and cohort_n belongs to step 1. Captured before the bookkeeping
          * below resets it. */
-        const int mid_cohort = (aux->cohort_slice > 0);
+        /* Single-end input: a slice of the ramp is a batch of its own. Nothing
+         * about a single-end read depends on which reads share its batch (there
+         * is no insert-size estimate to make from the whole cohort), so a slice
+         * need not wait for the rest: it goes through the process and write
+         * steps as a complete batch, on the path every later batch takes
+         * (mem_process_seqs, which for single-end builds and writes each work
+         * item's records as it is aligned). Held back as part of a cohort, its
+         * regions stayed in memory until the cohort's last slice had been
+         * aligned, which made the first cohort the run's memory peak. The ramp
+         * itself is unchanged: the same slices are read at the same sizes, and
+         * the reads reach the output in the same order. */
+        const int standalone = !(aux->opt->flag & MEM_F_PE);
+        const int mid_cohort = (aux->cohort_slice > 0) && !standalone;
         /* The input ran out during (or before) this read. Not set when the
          * input ends exactly where a read is satisfied: that read is full, and
          * EOF only shows on the next, empty read. For an unsliced cohort that
@@ -851,14 +1446,21 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
          * --bam=0, not streamed); a sliced cohort is flushed by an empty item,
          * which is marked. */
         ret->input_ended = (sz < slice_target) || (ret->seqs == NULL) || (ret->n_seqs == 0);
-        ret->cohort_complete = ret->input_ended || (aux->cohort_bases >= aux->task_size);
-        if (ret->cohort_complete) {
+        const int ramp_done = ret->input_ended || (aux->cohort_bases >= aux->task_size);
+        ret->cohort_complete = ramp_done || standalone;
+        if (ramp_done) {
             aux->cohort_bases = 0;
             aux->cohort_slice = 0;
             aux->ramp_prev_target = 0;
             aux->cohort_index++;
             /* This item carries the cohort's arena to the write stage, which
              * destroys it. Drop our reference so the NEXT cohort starts fresh. */
+            aux->cohort_arena = NULL;
+        } else if (standalone) {
+            /* A single-end slice: the ramp goes on (cohort_bases, cohort_slice
+             * and ramp_prev_target carry to the next read), but this item is a
+             * whole batch and owns its arena, which its write step destroys. */
+            aux->cohort_slice++;
             aux->cohort_arena = NULL;
         } else {
             aux->cohort_slice++;
@@ -895,12 +1497,12 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
          * at the first whole-record boundary at or past the request, so delivered
          * and requested differ). */
         if (slice_target != aux->task_size)
-            fprintf(stderr, "[0000] read_chunk: %lld, slice: %lld, work_chunk_size: %lld, nseq: %d%s\n",
+            bseq_diag_printf("[0000] read_chunk: %lld, slice: %lld, work_chunk_size: %lld, nseq: %d%s\n",
                     (long long)aux->task_size, (long long)slice_target,
                     (long long)sz, ret->n_seqs,
                     ret->cohort_complete ? "" : " (cohort slice)");
         else
-            fprintf(stderr, "[0000] read_chunk: %lld, work_chunk_size: %lld, nseq: %d%s\n",
+            bseq_diag_printf("[0000] read_chunk: %lld, work_chunk_size: %lld, nseq: %d%s\n",
                     (long long)aux->task_size, (long long)sz, ret->n_seqs,
                     ret->cohort_complete ? "" : " (cohort slice)");
 
@@ -916,7 +1518,9 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
             free(ret);
             return 0;
         }
-        if (!aux->copy_comment){
+        /* The fast reader was told copy_comment and left every comment NULL
+         * without it, so only the legacy reader's comments need this pass. */
+        if (!aux->copy_comment && aux->legacy_reader){
             for (int i = 0; i < ret->n_seqs; ++i){
                 free(ret->seqs[i].comment);
                 ret->seqs[i].comment = 0;
@@ -962,6 +1566,23 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
                 char from_lo = is_r2 ? 'g' : 'c';
                 char to   = is_r2 ? 'A' : 'T';
                 int l = s->l_seq;
+                if (s->seq_packed == BSEQ_SEQ_PACKED) {
+                    /* A packed read (read_pack.h) holds only uppercase
+                     * A/C/G/T, so the ASCII path below would change no
+                     * control byte and touch no lowercase base: it would copy
+                     * the bases to meth_orig_seq and replace `from` by `to`.
+                     * Do exactly that on the packed form -- unpacking gives
+                     * the same ASCII copy, and the projected read is still
+                     * all A/C/G/T, so it stays packed and unpacks in step 1
+                     * to the bytes the ASCII projection writes. */
+                    read_arena_t *orig_arena = ret->read_arena ? ret->read_arena : aux->cohort_arena;
+                    xassert(orig_arena != NULL, "--meth: no read arena for meth_orig_seq");
+                    s->meth_orig_seq = (char *)read_arena_alloc(orig_arena, (size_t)l + 1);
+                    read_unpack_acgt((const uint8_t *)s->seq, (size_t)l, s->meth_orig_seq);
+                    s->meth_base_ot = is_r2 ? 0 : 1;
+                    read_pack_replace((uint8_t *)s->seq, (size_t)l, is_r2 ? 2u : 1u, is_r2 ? 0u : 3u);
+                    continue;
+                }
                 /* The fast FASTQ reader keeps a sequence line's full parsed
                  * length even when it holds a control byte (0, TAB, CR, ...).
                  * Everything below treats s->seq as l_seq ASCII bases, and such
@@ -1002,12 +1623,27 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
                 }
             }
         }
+        /* -v 4 only, like cohort_reserve: lets a test tell that the reader
+         * packed reads (and kept others as ASCII), which output never shows. */
+        if (bwa_verbose >= 4 && aux->pack_reads && !aux->legacy_reader) {
+            int n_packed = 0;
+            for (int i = 0; i < ret->n_seqs; ++i) n_packed += ret->seqs[i].seq_packed == BSEQ_SEQ_PACKED;
+            bseq_diag_printf("[0000] reads_2bit: %d of %d reads packed\n", n_packed, ret->n_seqs);
+        }
         {
-            int64_t size = 0;
-            for (int i = 0; i < ret->n_seqs; ++i) size += ret->seqs[i].l_seq;
+            /* The fast reader's sz is this sum already (it adds each record's
+             * l_seq as it stores it, and nothing above changes l_seq), so only
+             * the legacy reader's batch is walked for it. */
+            int64_t size = sz;
+            if (aux->legacy_reader) {
+                size = 0;
+                for (int i = 0; i < ret->n_seqs; ++i) size += ret->seqs[i].l_seq;
+            }
 
-            fprintf(stderr, "\t[0000][ M::%s] read %d sequences (%ld bp)...\n",
-                    __func__, ret->n_seqs, (long)size);
+            /* Named for kt_pipeline, as before the read step became its own
+             * function, so the line reads the same. */
+            bseq_diag_printf("\t[0000][ M::%s] read %d sequences (%ld bp)...\n",
+                             "kt_pipeline", ret->n_seqs, (long)size);
         }
 
         /* [dedup-reads] Run the read-memo pre-pass here, on the read step, for an
@@ -1017,11 +1653,14 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
          * per 1M-read chunk) ran with the whole kt_for pool idle; here it
          * overlaps the previous chunk's alignment instead.
          *
-         * Same result: the pre-pass is a pure function of this item's read bases
+         * Same result: the pre-pass's roles are a function of this item's read bases
          * and their order (a pair's role is "first pair with these exact bases"
-         * or "duplicate of pair j"), and nothing changes those bases between here
+         * or "duplicate of pair j"; under auto, whether it runs also reads a
+         * process-wide skip counter that only disarms, which never changes
+         * output), and nothing changes those bases between here
          * and mem_process_seqs -- the --meth projection above is the only edit,
-         * runs first, and --meth is not eligible anyway.
+         * and it runs first (the pre-pass keys --meth reads on meth_orig_seq,
+         * which the projection fills).
          *
          * Thread safety: this item is owned by step 0 until it is handed to step
          * 1 through the pipeline's mutex, which orders the writes to ret->memo
@@ -1030,19 +1669,337 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
          * (flag, meth_mode: fixed for the run). */
         if (ret->cohort_complete && !mid_cohort && !(aux->opt->flag & MEM_F_SMARTPE)
             && mem_read_memo_prepass_eligible(aux->opt, ret->n_seqs)) {
-            ret->memo.r = read_memo_prepass(aux->opt, ret->seqs, ret->n_seqs, &ret->memo.st);
-            ret->has_memo = 1;
-            /* read_wall was sampled above; extend it over the pre-pass, which
-             * is now part of the read step's serial time. */
-            if (sp_enabled()) ret->prof.read_wall = sp_wall() - sp_r0;
+            if (pr != NULL) {
+                pr->memo = 1;
+            } else {
+                ret->memo.r = read_memo_prepass(aux->opt, ret->seqs, ret->n_seqs, &ret->memo.st);
+                ret->has_memo = 1;
+                /* read_wall was sampled above; extend it over the pre-pass, which
+                 * is now part of the read step's serial time. */
+                if (sp_enabled()) ret->prof.read_wall = sp_wall() - sp_r0;
+            }
         }
 
         return ret;
     } // Step 0
+}
+
+static preread_t g_preread;
+/* Outside g_preread, which is cleared with memset. */
+static pthread_mutex_t g_preread_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_preread_cv = PTHREAD_COND_INITIALIZER;
+
+static void *preread_main(void *arg)
+{
+    preread_t *pr = (preread_t *) arg;
+    /* Publish the open before starting the BGZF decode workers: their set-up
+     * queries the input's metadata (fstat), which can stall on a network
+     * mount, and main_mem waits for the open (preread_wait_open) before it
+     * opens -o, whose error must not wait for that. The -v 4 workers line
+     * waits for `workers` instead (preread_wait_workers). */
+    mem_open_inputs_raw(pr->in);
+    pthread_mutex_lock(&g_preread_mu);
+    pr->opened = 1;
+    pthread_cond_broadcast(&g_preread_cv);
+    pthread_mutex_unlock(&g_preread_mu);
+    mem_start_bgzf_workers(pr->in);
+    pthread_mutex_lock(&g_preread_mu);
+    pr->workers = 1;
+    pthread_cond_broadcast(&g_preread_cv);
+    pthread_mutex_unlock(&g_preread_mu);
+    int read_now = (pr->in->err == MEM_IN_OK);
+    if (read_now && pr->hold) {
+        pthread_mutex_lock(&g_preread_mu);
+        while (!pr->go && !pr->release) pthread_cond_wait(&g_preread_cv, &g_preread_mu);
+        read_now = pr->go;
+        pthread_mutex_unlock(&g_preread_mu);
+    }
+    if (read_now) {
+        bseq_diag_install(&pr->diag);
+        pr->ret = kt_read_step(pr->in->aux, pr);
+        bseq_diag_install(NULL);
+        pr->pending = 1;
+    }
+    pthread_mutex_lock(&g_preread_mu);
+    pr->done = 1;
+    pthread_cond_broadcast(&g_preread_cv);
+    while (pr->adopt_fn == NULL && !pr->release) pthread_cond_wait(&g_preread_cv, &g_preread_mu);
+    void *(*fn)(void *) = pr->adopt_fn;
+    void *fn_arg = pr->adopt_arg;
+    pthread_mutex_unlock(&g_preread_mu);
+    return fn != NULL ? fn(fn_arg) : NULL;
+}
+
+/* Whether the first-slice read waits for the index load to finish.
+ *
+ * The load's parallel phases run one worker per chunk (index_load_threads, 8
+ * by default) and each phase ends with its slowest worker. On an x86-64 host
+ * a ninth busy thread during the first phase leaves one worker sharing a
+ * core (an SMT sibling) long after the 15-20 ms read is over, so that phase
+ * ends 25-100 ms later, more than the read saves. There the thread opens the
+ * inputs during the load and reads once the load is over, while main_mem
+ * sets the pipeline up (which takes about as long as the read). Elsewhere,
+ * and on an x86-64 host whose load is capped below 8 workers (AMD Zen 3: 4),
+ * the read runs during the load: the extra thread costs the load nothing
+ * there, and holding a slow first read (BGZF) back would only delay it.
+ * The rule keys on the host's cap (index_load_threads_host_cap), not on the
+ * workers a run's -t or BWA3_LOAD_THREADS leaves the load: it was measured at
+ * -t 16, where the two agree. On every host the read is also held when the
+ * index is staged in shared memory (`bwa-mem3 shm`, which load_index then
+ * attaches): the attach takes next to no time, so a read "during the load"
+ * overlaps nothing and only competes with the pipeline's threads as they
+ * start (AMD Zen 3, hg38 paired gzip, -t 64: +2.5% wall against the build
+ * without the read-ahead when read during the load, -0.6% when held). That
+ * was measured on Zen 3 only; it applies on every CPU because the attach is
+ * near-instant everywhere, so there is no load for the read to overlap.
+ * BWA_MEM3_PREREAD_HOLD=0|1 overrides the default; any other non-empty value
+ * is reported on stderr and the default kept. The slice is the same either
+ * way. preread_hold_resolve is the pure rule (declared in fastmap.h for its
+ * unit test); preread_hold_default applies it to this build, host and index
+ * and reports a bad value. */
+int preread_hold_resolve(int is_x86_64, int load_cap, int shm_staged, const char *env, int *bad,
+                         int *shm_reason)
+{
+    const int dflt = shm_staged || (is_x86_64 && load_cap >= 8);
+    const int pin = bwa3_env_pin01_parse(env);
+    if (bad != NULL) *bad = (pin == -2);
+    /* The default decides, and the staged index alone makes it hold (the
+     * x86-64 cap may agree). */
+    if (shm_reason != NULL) *shm_reason = pin < 0 && shm_staged;
+    return pin >= 0 ? pin : dflt;
+}
+
+static int preread_hold_default(const char *idx_prefix, int *hold_shm)
+{
+#if defined(__x86_64__) || defined(_M_X64)
+    const int is_x86_64 = 1;
+#else
+    const int is_x86_64 = 0;
+#endif
+    /* The host's load cap is looked up only where it decides the default.
+     * main_mem calls this on its own thread before the prefetch thread starts,
+     * so the warning is printed once, before the index load. */
+    const int load_cap = is_x86_64 ? index_load_threads_host_cap() : 0;
+    /* load_index attaches a staged index only once the prefetch thread runs,
+     * so ask the shm registry now whether the index's stage is complete
+     * (bwa_shm_test_complete, the check `bwa-mem3 shm` makes for an index
+     * already staged: a registry entry for its basename whose segment header
+     * is complete; it maps only the header and the seed jump table's tag, and
+     * for a 1 GB stage attaches and detaches its segment, touching no page). A
+     * stage still in progress, interrupted or unusable does not count, as the
+     * attach would not take it. A complete stage the attach still declines (a
+     * seed-only `shm --meth` stage for a run that needs the packed reference,
+     * say) loads from disk with the read held, as BWA_MEM3_PREREAD_HOLD=1
+     * would. */
+    const int shm_staged = bwa_shm_test_complete(idx_prefix) == 1;
+    const char *e = getenv("BWA_MEM3_PREREAD_HOLD");
+    int bad = 0;
+    const int hold = preread_hold_resolve(is_x86_64, load_cap, shm_staged, e, &bad, hold_shm);
+    /* A bad value keeps the default, which is then `hold`. */
+    if (bad)
+        fprintf(stderr, "WARNING: BWA_MEM3_PREREAD_HOLD='%s' is not 0 or 1; ignoring it and using %d\n",
+                e, hold);
+    return hold;
+}
+
+/* The index load is over: a held first-slice read starts now. */
+static void preread_go(void)
+{
+    if (!g_preread.started) return;
+    pthread_mutex_lock(&g_preread_mu);
+    g_preread.go = 1;
+    pthread_cond_broadcast(&g_preread_cv);
+    pthread_mutex_unlock(&g_preread_mu);
+}
+
+/* Wait until the prefetch thread has opened the inputs (in->err is final). An
+ * input that blocks on open (a FIFO with no writer yet) blocks here, where the
+ * open used to run. */
+static void preread_wait_open(void)
+{
+    pthread_mutex_lock(&g_preread_mu);
+    while (!g_preread.opened) pthread_cond_wait(&g_preread_cv, &g_preread_mu);
+    pthread_mutex_unlock(&g_preread_mu);
+}
+
+/* Wait until the prefetch thread has started the BGZF decode workers (or
+ * found none to start), so in->bgzf_started is final. No-op without it. */
+static void preread_wait_workers(void)
+{
+    if (!g_preread.started) return;
+    pthread_mutex_lock(&g_preread_mu);
+    while (!g_preread.workers) pthread_cond_wait(&g_preread_cv, &g_preread_mu);
+    pthread_mutex_unlock(&g_preread_mu);
+}
+
+/* Join `tid`, or report the failure as `[who] pthread_join failed` and _exit:
+ * a failed join can leave the thread running, and exit() would run atexit
+ * handlers and static destructors against it (see pread_chunk_fail). Shared
+ * by process() for the pipeline's workers and by preread_join. */
+static void join_or_die(pthread_t tid, const char *who)
+{
+    const int join_ret = pthread_join(tid, NULL);
+    if (join_ret != 0) {
+        fprintf(stderr, "[%s] pthread_join failed: %s\n", who, strerror(join_ret));
+        fflush(stderr);
+        _exit(EXIT_FAILURE);
+    }
+}
+
+/* Release and join the prefetch thread; no-op when it is not running (or the
+ * pipeline adopted it, preread_adopt). */
+static void preread_join(void)
+{
+    if (!g_preread.started) return;
+    pthread_mutex_lock(&g_preread_mu);
+    g_preread.release = 1;
+    pthread_cond_broadcast(&g_preread_cv);
+    pthread_mutex_unlock(&g_preread_mu);
+    join_or_die(g_preread.tid, __func__);
+    g_preread.started = 0;
+}
+
+/* Hand the prefetch thread to the pipeline as worker 0: once its read is over
+ * it runs fn(arg), and the caller joins *tid like a worker it created. Returns
+ * 0 (and changes nothing) when no prefetch thread is running. Worker 0 is the
+ * pipeline's first reader (ktp_worker), so the first step-0 call, which takes
+ * the slice (kt_pipeline), runs on the thread that read it. */
+static int preread_adopt(void *(*fn)(void *), void *arg, pthread_t *tid)
+{
+    if (!g_preread.started) return 0;
+    *tid = g_preread.tid;
+    pthread_mutex_lock(&g_preread_mu);
+    /* Clear `started` before the thread can wake: as worker 0 it reaches the
+     * first step-0 call (kt_pipeline), which would otherwise see it set and
+     * join itself (EDEADLK). The pipeline joins it now. */
+    g_preread.started = 0;
+    g_preread.adopt_fn = fn;
+    g_preread.adopt_arg = arg;
+    pthread_cond_broadcast(&g_preread_cv);
+    pthread_mutex_unlock(&g_preread_mu);
+    return 1;
+}
+
+/* The pipeline's first read step: print what the read held back (and exit
+ * there on a malformed record, as the read itself would have), run the
+ * read-memo pre-pass if it is due, and hand over the item. */
+static ktp_data_t *preread_take(ktp_aux_t *aux)
+{
+    /* -v 4 only, like cohort_reserve: lets a test tell that the read-ahead
+     * ran, which the output and the default stderr never show, and whether
+     * the read waited for the index load (preread_hold_default), and whether
+     * the default held it because the index is staged in shared memory. */
+    if (bwa_verbose >= 4)
+        fprintf(stderr, "[0000] first slice read %s the index load%s\n",
+                g_preread.hold ? "after" : "during",
+                g_preread.hold_shm ? " (held: index staged in shared memory)" : "");
+    bseq_diag_replay(&g_preread.diag);
+    ktp_data_t *ret = g_preread.ret;
+    if (g_preread.memo) {
+        ret->memo.r = read_memo_prepass(aux->opt, ret->seqs, ret->n_seqs, &ret->memo.st);
+        ret->has_memo = 1;
+    }
+    bseq_diag_free(&g_preread.diag);
+    memset(&g_preread, 0, sizeof(g_preread));
+    return ret;
+}
+
+/* Drop the prefetch on an early error return in main_mem: join the thread
+ * and free the item it read, which will never reach the pipeline. A partial
+ * slice leaves its arena with the cohort (aux->cohort_arena); a
+ * cohort-completing one carries it. Give both the open and read one shared
+ * monotonic deadline: even a regular file's read or metadata can stall on a
+ * network mount, so cleanup never probes the filesystem or waits indefinitely.
+ * On timeout the helper still uses the readers, aux and opt, so exit with the
+ * status the caller would return (1). The caller has printed its error, and nothing was
+ * written to the output. _exit, not exit(): exit() would run atexit
+ * handlers and static destructors against the live thread (see
+ * pread_chunk_fail). */
+static void preread_discard(void)
+{
+    if (g_preread.started) {
+        struct timespec deadline;
+        const int clock_ok = clock_gettime(CLOCK_MONOTONIC, &deadline) == 0;
+        if (clock_ok) ++deadline.tv_sec;
+        pthread_mutex_lock(&g_preread_mu);
+        if (g_preread.hold && !g_preread.go) {
+            /* A held helper skips its read even if its open has not ended yet. */
+            g_preread.release = 1;
+            pthread_cond_broadcast(&g_preread_cv);
+        }
+        while (!g_preread.done && clock_ok) {
+            struct timespec now;
+            if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 || now.tv_sec > deadline.tv_sec ||
+                (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec)) break;
+            /* Error-path only. Relative sleeps avoid platform-specific condvar
+             * clocks (Darwin lacks pthread_condattr_setclock) and wall-clock
+             * jumps. Broadcasts cannot reset the single absolute deadline. */
+            const struct timespec pause = {0, 1000000};
+            pthread_mutex_unlock(&g_preread_mu);
+            const int wait_ret = nanosleep(&pause, NULL);
+            const int wait_errno = errno;
+            pthread_mutex_lock(&g_preread_mu);
+            if (wait_ret != 0 && wait_errno != EINTR) break;
+        }
+        const int done = g_preread.done;
+        pthread_mutex_unlock(&g_preread_mu);
+        if (!done) {
+            fflush(stdout);
+            fflush(stderr);
+            _exit(EXIT_FAILURE);
+        }
+        preread_join();
+    }
+    ktp_data_t *d = g_preread.pending ? g_preread.ret : NULL;
+    /* -v 4 only: lets a test tell that the slice was dropped here, by the
+     * teardown that frees it, and not left to an _exit. */
+    if (d != NULL && bwa_verbose >= 4) fprintf(stderr, "[0000] first slice dropped after its read\n");
+    if (d != NULL) {
+        ktp_aux_t *aux = g_preread.in->aux;
+        for (int i = 0; i < d->n_seqs; ++i) release_read_record(&d->seqs[i]);
+        read_arena_destroy(d->read_arena);
+        read_arena_destroy(aux->cohort_arena);
+        aux->cohort_arena = NULL;
+        free(d->seqs);
+        free(d);
+    }
+    bseq_diag_free(&g_preread.diag);
+    memset(&g_preread, 0, sizeof(g_preread));
+}
+
+ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, worker_t &w)
+{
+    ktp_aux_t *aux = (ktp_aux_t*) shared;
+    ktp_data_t *ret = (ktp_data_t*) data;
+
+    if (step == 0) {
+        /* The first step-0 call takes the first-slice prefetch's item, so
+         * nothing before the pipeline's first read waits for input. process()
+         * adopts a running prefetch thread as worker 0 (preread_adopt, which
+         * clears `started` before creating any other worker), and worker 0
+         * takes step 0 first, so that call runs on the prefetch thread itself,
+         * after preread_main set `done`: there is nothing to join or wait for.
+         * Later step-0 calls come after it in pipeline order. */
+        xassert(!g_preread.started, "kt_pipeline: the first-slice prefetch thread was not adopted");
+        return g_preread.pending ? preread_take(aux) : kt_read_step(aux, NULL);
+    }
     else if (step == 1)  /* Step 2: Main processing-engine */
     {
         static int task = 0;
         ret->seq = aux->items_processed++;   /* step 1 runs items in pipeline order */
+        /* --profile: the process step's wall and CPU start here, so they
+         * include the unpack below (its two pool passes add to proc_cpu); the
+         * balance stats are the last pool pass's, mem_process_seqs'. */
+        double sp_p0 = 0.0;
+        if (sp_enabled()) {
+            sp_chunk_init(&g_ktfor);          /* reset balance + encode accumulator */
+            g_ktfor.encode = 0.0;             /* accumulate (sp_chunk_init left it NaN) */
+            sp_p0 = sp_wall();
+        }
+        /* Before anything reads this slice's bases (the smart-pair split, the
+         * cohort accumulator and mem_process_seqs all copy or read seq): give
+         * every packed read its ASCII bytes back. */
+        seq_unpack_slice(aux, ret->seqs, ret->n_seqs, w.nthreads);
         stream_ctx_t stream_ctx;
         /* regs must hold the whole COHORT, not just the reads this item carries.
          * A sliced cohort aligns each slice as it arrives and keeps the results
@@ -1059,8 +2016,10 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
          * zeroing, and why dropping the whole-array calloc is output-neutral.
          *
          * Only regs is sized by the read count. chain_scratch/seed_scratch are
-         * per-thread windows sized by nthreads * BATCH_SIZE and are unaffected
+         * per-thread windows sized by nthreads * BATCH_SIZE * xbatch_ext, unaffected
          * by how many reads a chunk turns out to hold. */
+        if (w.alt_src && aux->cohort_n == 0)
+            mem_meth_project_batch_begin(w.alt_src, (size_t) w.nreads);
         int32_t regs_want = aux->cohort_n + ret->n_seqs;
         if (w.nreads < regs_want)
         {
@@ -1087,11 +2046,20 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
                               regs_want);
                 w.alt_oa = oa_tmp;
             }
+            if (opt->alt_lift && meth_mapq_conversion_blind(opt)) {
+                mem_alnreg_v *src_tmp = (mem_alnreg_v *) realloc(w.alt_src,
+                                                (size_t) regs_want * sizeof(mem_alnreg_v));
+                xassert(src_tmp != NULL, "out of memory: cohort ALT source slots");
+                // Preserve earlier slices and initialize only the newly grown slots.
+                memset(src_tmp + w.nreads, 0, (size_t) (regs_want - w.nreads) * sizeof(mem_alnreg_v));
+                w.alt_src = src_tmp;
+                mem_meth_project_account_slots(w.nreads, regs_want);
+            }
             w.nreads = regs_want;
         }
 
         /* The per-thread chaining scratch must never be resized per chunk: it is
-         * sized from nthreads * BATCH_SIZE in worker_alloc and indexed by tid, so
+         * sized from nthreads * BATCH_SIZE * xbatch_ext (worker_alloc), indexed by tid, so
          * an nreads-shaped reallocation here would give back the memory this
          * sizing reclaimed, and a SMALLER one would hand two threads overlapping
          * windows.
@@ -1113,13 +2081,6 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
         }
 
         fprintf(stderr, "[0000] Calling mem_process_seqs.., task: %d\n", task++);
-
-        double sp_p0 = 0.0;
-        if (sp_enabled()) {
-            sp_chunk_init(&g_ktfor);          /* reset balance + encode accumulator */
-            g_ktfor.encode = 0.0;             /* accumulate (sp_chunk_init left it NaN) */
-            sp_p0 = sp_wall();
-        }
 
         uint64_t tim = __rdtsc();
         if (opt->flag & MEM_F_SMARTPE)
@@ -1147,6 +2108,7 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
                     bseq1_t *dst = &ret->seqs[sep[0][i].id];
                     bseq1_t *src = &sep[0][i];
                     dst->sam      = src->sam;      src->sam      = NULL;
+                    dst->l_sam    = src->l_sam;    src->l_sam    = 0;
                     dst->bams     = src->bams;     src->bams     = NULL;
                     dst->n_bams   = src->n_bams;   src->n_bams   = 0;
                     dst->cap_bams = src->cap_bams; src->cap_bams = 0;
@@ -1166,6 +2128,7 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
                     bseq1_t *dst = &ret->seqs[sep[1][i].id];
                     bseq1_t *src = &sep[1][i];
                     dst->sam      = src->sam;      src->sam      = NULL;
+                    dst->l_sam    = src->l_sam;    src->l_sam    = 0;
                     dst->bams     = src->bams;     src->bams     = NULL;
                     dst->n_bams   = src->n_bams;   src->n_bams   = 0;
                     dst->cap_bams = src->cap_bams; src->cap_bams = 0;
@@ -1214,11 +2177,13 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
                  *
                  * Deliberately NOT projected on the cohort's first slice, even
                  * though that is where the reallocs would be saved. On the first
-                 * slice "more is coming" is not yet known: a file that ends
-                 * exactly at the slice boundary returns sz == slice_target with
-                 * seqs != NULL, which fails every cohort_complete test, so the
-                 * slice looks mid-cohort and EOF only surfaces on the next read
-                 * as the empty flush item (see the memcpy guard below). Projecting
+                 * slice "more is coming" is not yet known: a paired-end file
+                 * that ends exactly at the slice boundary returns sz ==
+                 * slice_target with seqs != NULL, which fails every
+                 * cohort_complete test, so the slice looks mid-cohort and EOF
+                 * only surfaces on the next read as the empty flush item (see
+                 * the memcpy guard below). A single-end slice is a batch of its
+                 * own (cohort_complete), so it never accumulates here. Projecting
                  * there would reserve a whole task_size -- ~330 MB for what turns
                  * out to be one ~16 Mbase slice, strictly worse than the doubling
                  * this replaces. Waiting for cohort_n > 0 makes a second slice the
@@ -1327,6 +2292,15 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
             ret->n_seqs = aux->cohort_n;
             aux->cohort_seqs = NULL; aux->cohort_n = 0; aux->cohort_cap = 0;
         }
+        /* --meth SAM text: format the records here, on the pool, rather than
+         * one at a time in the write step (meth_preformat_item). */
+        if (aux->meth_preformat) {
+            meth_preformat_item(aux, ret->seqs, ret->n_seqs, w.nthreads);
+            ret->meth_text = 1;
+        }
+        /* The cohort is complete and every record is built: its unpacked
+         * bases are dead (the write step reads only sam/bams). */
+        seq_unpack_release(aux);
         tprof[MEM_PROCESS2][0] += __rdtsc() - tim;
 
         /* Release step 0's pre-pass now that mem_process_seqs has finished with
@@ -1377,8 +2351,15 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
         struct bam_writer_s *const out_bam_bw = aux->bam_writer;
 
         /* Reads before n_streamed were written and released by the process
-         * step (stream_emit_prefix); 0 when it did not stream. */
-        for (int i = ret->n_streamed; i < ret->n_seqs; )
+         * step (stream_emit_prefix); 0 when it did not stream. SAM text (no
+         * BAM writer of either kind) goes out as one range; the BAM paths
+         * write record by record, pairing --meth mates by QNAME. */
+        const bool out_sam_text = !(out_meth_mode && out_meth_bw != NULL) && out_bam_bw == NULL;
+        if (out_sam_text)
+            sp_wbytes += write_sam_text_range(aux->fp, ret->seqs, ret->n_streamed, ret->n_seqs);
+        /* The BAM loop; for SAM text its range is empty (it starts at n_seqs). Kept
+         * as one loop rather than an else branch, which changed this function's code. */
+        for (int i = out_sam_text ? ret->n_seqs : ret->n_streamed; i < ret->n_seqs; )
         {
             int group_size = 1;
             if (out_meth_mode && out_flag_pe
@@ -1387,7 +2368,21 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
                 group_size = 2;
             }
 
-            if (out_meth_mode && out_meth_bw != NULL) {
+            if (ret->meth_text) {
+                /* Step 1 already formatted the group (meth_preformat_item). */
+                for (int k = 0; k < group_size; ++k) {
+                    const bseq1_t *r = &ret->seqs[i+k];
+                    const char *t = r->sam;
+#ifndef DISABLE_OUTPUT
+                    errno = 0;
+                    if (t != NULL && meth_bam_writer_write_text(out_meth_bw, t, sam_text_len(r)) < 0)
+                        err_fatal(__func__, "failed to write the --meth output: %s",
+                                  bwa_output_errno() ? strerror(bwa_output_errno()) : "write error");
+#else
+                    (void) t; (void) r;
+#endif
+                }
+            } else if (out_meth_mode && out_meth_bw != NULL) {
                 /* Gather all bam1_t* in the QNAME group, propagate QC fail, emit. */
                 int total = 0;
                 for (int k = 0; k < group_size; ++k) total += ret->seqs[i+k].n_bams;
@@ -1404,25 +2399,22 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
                     meth_bam_group_propagate_qcfail(group, total);
                     for (int j = 0; j < total; ++j) {
 #ifndef DISABLE_OUTPUT
+                        errno = 0;
                         if (meth_bam_writer_write(out_meth_bw, group[j]) < 0)
-                            err_fatal(__func__, "failed to write meth BAM record");
+                            err_fatal(__func__, "failed to write the --meth output: %s",
+                                      bwa_output_errno() ? strerror(bwa_output_errno()) : "write error");
 #endif
                         bam_writer_free(group[j]);
                     }
                     free(group);
                 }
-            } else if (out_bam_bw != NULL) {
-                for (int k = 0; k < group_size; ++k)
-                    write_bam_records(out_bam_bw, &ret->seqs[i+k]);
             } else {
                 for (int k = 0; k < group_size; ++k)
-                    write_sam_text(aux->fp, &ret->seqs[i+k]);
+                    write_bam_records(out_bam_bw, &ret->seqs[i+k]);
             }
 
-            for (int k = 0; k < group_size; ++k) {
-                if (sp_enabled() && ret->seqs[i+k].sam) sp_wbytes += (long)strlen(ret->seqs[i+k].sam);
+            for (int k = 0; k < group_size; ++k)
                 release_read_record(&ret->seqs[i+k]);
-            }
             i += group_size;
         }
         /* BWA_MEM3_STREAM_STATS=1 only, so a test can tell that streaming
@@ -1464,11 +2456,38 @@ ktp_data_t *kt_pipeline(void *shared, int step, void *data, mem_opt_t *opt, work
          * batches 1, 2, 4, 8, ... (plus one retry after an incomplete sample);
          * stderr-only, never touches output. See bwa_thp.h. */
         bwa_thp_check_batch(&aux->thp);
+        mem_batch_purge();
 
         return 0;
     } // step 2
 
     return 0;
+}
+
+/* How many items the read step may run ahead of the process step: 1, the item
+ * that is read while the one before it is aligned, or 2, a second item read
+ * behind that one, which keeps one more batch of reads in memory.
+ *
+ * The default is 1 for paired-end input and 2 for single-end. A paired-end
+ * batch takes several times longer to align than to read, so the second
+ * batch of read-ahead never shortens a run and only holds memory. A
+ * single-end batch aligns in about the time it takes to read one from
+ * compressed input, and there the second batch absorbs the reader's
+ * variation: without it single-end wall time rose 1.3% on Graviton 4.
+ *
+ * BWA_MEM3_READ_AHEAD=1|2 overrides the default for either (digits only,
+ * bwa3_env_int_strict, so "01" is 1); any other non-empty value is reported
+ * on stderr and the default kept. Output is the same either way:
+ * the same reads go through the same steps in the same order; only when a
+ * read starts changes. */
+static int ktp_read_ahead(int paired)
+{
+    const int dflt = paired ? 1 : 2;
+    const char *e = getenv("BWA_MEM3_READ_AHEAD");
+    bool bad = false;
+    const int v = (int)bwa3_env_int_strict(e, 1, 2, dflt, &bad);
+    if (bad) fprintf(stderr, "WARNING: BWA_MEM3_READ_AHEAD='%s' is not 1 or 2; ignoring it and using %d\n", e, dflt);
+    return v;
 }
 
 static void *ktp_worker(void *data)
@@ -1489,8 +2508,31 @@ static void *ktp_worker(void *data)
                 if (p->workers[i].step <= w->step && p->workers[i].index < w->index)
                     break;
             }
+            /* Read-ahead bound (ktp_read_ahead): with three workers, one item
+             * can be in the process step, a second read and waiting for it,
+             * and a third being read behind that, so three batches of reads
+             * are resident. At read_ahead 1 (the paired-end default) the next
+             * read does not start
+             * while an item that has been read is still waiting for the
+             * process step. That item starts as soon as the step is free,
+             * and the read then overlaps its compute as before; only the
+             * second batch of read-ahead goes. The waiting item has the
+             * smaller index, so it never waits on this worker. */
+            if (i == p->n_workers && w->step == 0 && p->read_ahead < 2) {
+                for (i = 0; i < p->n_workers; ++i) {
+                    if (w == &p->workers[i]) continue;
+                    if (p->workers[i].step == 1 && !p->workers[i].running)
+                        break;
+                }
+            }
             if (i == p->n_workers) break; // no workers with smaller indices are doing w->step or the previous steps
             pthread_ret = pthread_cond_wait(&p->cv, &p->mutex);
+            assert(pthread_ret == 0);
+        }
+        w->running = 1;
+        /* A worker holding back its read waits for exactly this. */
+        if (w->step == 1 && p->read_ahead < 2) {
+            pthread_ret = pthread_cond_broadcast(&p->cv);
             assert(pthread_ret == 0);
         }
         pthread_ret = pthread_mutex_unlock(&p->mutex);
@@ -1503,6 +2545,7 @@ static void *ktp_worker(void *data)
         // update step and let other workers know
         pthread_ret = pthread_mutex_lock(&p->mutex);
         assert(pthread_ret == 0);
+        w->running = 0;
         w->step = w->step == p->n_steps - 1 || w->data? (w->step + 1) % p->n_steps : p->n_steps;
 
         if (w->step == 0) w->index = p->index++;
@@ -1610,6 +2653,35 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads)
         aux->stream_stats = ss_env && *ss_env && strcmp(ss_env, "0") != 0;
         aux->items_processed = 0;
         aux->items_written = 0;
+        /* --meth SAM text: format records on the step-1 pool (meth_preformat_item).
+         * On by default on aarch64, where the write step's formatting held the
+         * pipeline back (Graviton 4 --meth wall -2%); off by default on x86,
+         * where it moved no wall time and cost CPU (Zen 4 +1.1..+1.4%,
+         * Sapphire Rapids +0.5%).
+         * BWA_MEM3_METH_PREFORMAT=1|0 turns it on or off on any host (A/B
+         * runs); the output is the same either way. */
+#if defined(__aarch64__)
+        const int mp_dflt = 1;
+#else
+        const int mp_dflt = 0;
+#endif
+        const char *mp_env = getenv("BWA_MEM3_METH_PREFORMAT");
+        int mp_on = mp_dflt;
+        if (mp_env && *mp_env) {
+            if (strcmp(mp_env, "0") == 0) mp_on = 0;
+            else if (strcmp(mp_env, "1") == 0) mp_on = 1;
+            else
+                fprintf(stderr, "WARNING: BWA_MEM3_METH_PREFORMAT='%s' is not 0 or 1; "
+                                "ignoring it and keeping the default (%d)\n", mp_env, mp_dflt);
+        }
+        aux->meth_preformat = mp_on && opt->meth_mode && g_meth_bam_writer != NULL
+                              && meth_bam_writer_preformat_ok(g_meth_bam_writer);
+        /* Which path the run took, not only what was asked: =1 also needs SAM text that
+         * meth_bam_writer_preformat_ok accepts, and meth_sam_output.sh checks this line so
+         * its 0-vs-1 comparison cannot pass with both legs on the write-step path. */
+        if (opt->meth_mode && bwa_verbose >= 3)
+            fprintf(stderr, "[M::%s] --meth record formatting: %s\n", __func__,
+                    aux->meth_preformat ? "worker pool" : "write step");
     }
 
     w.ref_string = aux->ref_string;
@@ -1633,6 +2705,13 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads)
     // w.memSize = nreads;
 
     aux_.n_workers = p_nt;
+    /* The inputs are open by now (the read-ahead thread or main_mem opened
+     * them), so MEM_F_PE says whether the input is paired. */
+    aux_.read_ahead = ktp_read_ahead((opt->flag & MEM_F_PE) != 0);
+    /* -v 4 only, like cohort_reserve: lets a test tell which read-ahead bound
+     * is in effect, which the output and the default stderr never show. */
+    if (bwa_verbose >= 4)
+        fprintf(stderr, "[0000] read_ahead: %d\n", aux_.read_ahead);
     aux_.n_steps = n_steps;
     aux_.shared = aux;
     aux_.index = 0;
@@ -1647,7 +2726,7 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads)
 
     for (int i = 0; i < p_nt; ++i) {
         ktp_worker_t *wr = &aux_.workers[i];
-        wr->step = 0; wr->pl = &aux_; wr->data = 0;
+        wr->step = 0; wr->pl = &aux_; wr->data = 0; wr->running = 0;
         wr->index = aux_.index++;
         wr->i = i;
         wr->opt = opt;
@@ -1661,6 +2740,9 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads)
      * _exit, not err_fatal's exit(): exit() would run atexit handlers and
      * static destructors against live threads (see pread_chunk_fail). */
     for (int i = 0; i < p_nt; ++i) {
+        /* Worker 0 runs on the first-slice prefetch thread when there is one
+         * (preread_adopt), so the slice's memory stays with a live thread. */
+        if (i == 0 && preread_adopt(ktp_worker, (void*) &aux_.workers[0], &ptid[0])) continue;
         pthread_ret = pthread_create(&ptid[i], 0, ktp_worker, (void*) &aux_.workers[i]);
         if (pthread_ret != 0) {
             fprintf(stderr, "[%s] pthread_create failed: %s\n", __func__, strerror(pthread_ret));
@@ -1669,14 +2751,7 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads)
         }
     }
 
-    for (int i = 0; i < p_nt; ++i) {
-        pthread_ret = pthread_join(ptid[i], 0);
-        if (pthread_ret != 0) {
-            fprintf(stderr, "[%s] pthread_join failed: %s\n", __func__, strerror(pthread_ret));
-            fflush(stderr);
-            _exit(EXIT_FAILURE);
-        }
-    }
+    for (int i = 0; i < p_nt; ++i) join_or_die(ptid[i], __func__);
 
     /* Every worker has been joined and the handles are valid, so a destroy
      * failure (EBUSY, EINVAL) can only be a program bug: assert, not an error. */
@@ -1742,6 +2817,12 @@ static void update_a(mem_opt_t *opt, const mem_opt_t *opt0)
  *   - o + e: cells outside ksw_global2's band hold MINUS_INF (-2^30), and a gap
  *     state derived from one subtracts o + e twice more before it is discarded,
  *     so -2^30 - 2 * (o + e) must stay in int: o + e <= 2^29 - 1.
+ *   - min_seed_len * a: the mate-rescue score threshold, which the rescue
+ *     passes to ksw/kswv in the low 16 bits of the xtra word (KSW_XSUBO |
+ *     KSW_XSTART | minsc). A larger product spills into the flag bits above it
+ *     (0x10000 is KSW_XBYTE) and leaves a different threshold in the low bits,
+ *     so it must be at most 0xffff. -k is parsed to 1..0xffff and is not
+ *     scaled by -A, but the product still depends on both.
  * The sign constraints need no check here: -O >= 0, -E >= 1, -d >= 0 and
  * -U >= 0 hold at parse, the -x presets and --meth defaults set positive
  * values, and update_a() only multiplies by a positive -A. */
@@ -1763,6 +2844,14 @@ static int check_effective_scoring(const mem_opt_t *opt)
                         "alignment kernels' gap scores stay in range (check -O, -E and -A)\n",
                 (long long)opt->o_del + opt->e_del, (long long)opt->o_ins + opt->e_ins,
                 (long long)oe_max);
+        return -1;
+    }
+    if ((int64_t)opt->min_seed_len * opt->a > 0xffff) {
+        fprintf(stderr, "ERROR: the mate-rescue score threshold (-k times -A) is %lld (-k %d times "
+                        "-A %d); it must be at most %d, the largest threshold the alignment kernels "
+                        "carry, so at -A %d -k can be at most %d\n",
+                (long long)opt->min_seed_len * opt->a, opt->min_seed_len, opt->a, 0xffff, opt->a,
+                0xffff / opt->a);
         return -1;
     }
     return 0;
@@ -1836,12 +2925,14 @@ static void usage(const mem_opt_t *opt)
     fprintf(stderr, "    -o STR        Output SAM file name\n");
     fprintf(stderr, "    --bam[=N]     Emit BAM instead of SAM text. N=0 (default) = uncompressed;\n");
     fprintf(stderr, "                  1..9 = BGZF deflate levels. Writes to stdout; redirect with `>`.\n");
-    fprintf(stderr, "    --bam-threads INT  BGZF compression threads for --bam output [auto: -t/8]\n");
-    fprintf(stderr, "                  (0 = serial on the writer thread; auto scales with -t to hide deflate)\n");
+    fprintf(stderr, "    --bam-threads INT  BGZF compression threads for --bam output [auto: 0 at\n");
+    fprintf(stderr, "                  --bam=0, max(2,-t/8) at 1..3, max(4,-t/4) at 4..9]\n");
+    fprintf(stderr, "                  (0 = serial on the writer thread; auto scales with the level and -t)\n");
     fprintf(stderr, "    -t INT        number of threads, up to %d; values above %d are\n"
                      "                  clamped to %d [%d]\n",
             MAX_THREADS, MAX_THREADS, MAX_THREADS, opt->n_threads);
-    fprintf(stderr, "    -k INT        minimum seed length [%d]\n", opt->min_seed_len);
+    fprintf(stderr, "    -k INT        minimum seed length, 1..%d; -k times -A at most %d [%d]\n",
+            0xffff, 0xffff, opt->min_seed_len);
     fprintf(stderr, "    -w INT        band width for banded alignment, 0..%d [%d]\n", INT_MAX >> 2, opt->w);
     fprintf(stderr, "    -d INT        off-diagonal X-dropoff, non-negative [%d]\n", opt->zdrop);
     fprintf(stderr, "    -r FLOAT      look for internal seeds inside a seed longer than {-k} * FLOAT [%g]\n", opt->split_factor);
@@ -1851,8 +2942,10 @@ static void usage(const mem_opt_t *opt)
     fprintf(stderr, "    --dedup STR   extension-DP job dedup: 'off', 'on' (dedup identical jobs within each batch), or 'auto' (measure net benefit at runtime, latch, and periodically re-probe); alignment records byte-identical in every mode (@PG excluded, it embeds argv) [auto]\n");
     fprintf(stderr, "    --dedup-reads STR  whole-read-pair memoization: 'off', 'on', or 'auto' (measure the duplicate rate and net benefit at runtime, latch, and periodically re-probe); aligns once per distinct pair within a chunk and replays the per-read SAM stage, so alignment records are byte-identical in every mode. Benefits amplicon/UMI panels with PCR duplicates; ~no effect on WGS/exome [auto]\n");
     fprintf(stderr, "    --ks-dedup STR  cross-read SA-interval dedup: 'off', 'on' (resolve each distinct (k,s) suffix-array interval once per SA-resolve chunk and copy the coordinates to the reads that repeat it), or 'auto' (measure net benefit at runtime, latch, and periodically re-probe); alignment records byte-identical in every mode [auto]\n");
-    fprintf(stderr, "    --huge-pages  put the FM-index occurrence table on 1 GB huge pages from the host's reserved 1 GB pool (6 pages for hg38, about twice that for a --meth index); cuts dTLB page walks in seeding on hosts whose 1 GB pages reach the TLB; Linux 5.14+ only, alignment records byte-identical (only @PG CL differs, recording the flag), falls back to default pages when the pool is missing or too small; a table of 512 MiB or less (a small genome) stays on default pages; no effect on an index attached from shared memory [off]\n");
-    fprintf(stderr, "    --keep-contained-ext  opt out of the default contained-seed extension skip and run the reference extension path instead. By default a seed contained (same diagonal) in a longer in-chain seed has its banded-SW extension skipped once the post-extension containment purge confirms it; the skip is byte-identical to the reference path on all read lengths, including under --meth and --compat, so this flag only removes the speedup. Escape hatch / bit-exact A-B handle against older binaries [%s]\n", opt->skip_contained_ext? "off":"on");
+    fprintf(stderr, "    --huge-pages  put the FM-index occurrence table on 1 GB huge pages from the host's reserved 1 GB pool (6 pages for hg38, about twice that for a --meth index); cuts dTLB page walks in seeding on hosts whose 1 GB pages reach the TLB; Linux 5.14+ only, alignment records byte-identical (only @PG CL differs, recording the flag), falls back to default pages when the pool is missing or too small; a table of 512 MiB or less (a small genome) stays on default pages; no effect on an index attached from shared memory (stage it with `shm --huge-pages` instead) [off]\n");
+    fprintf(stderr, "    --low-memory  the smallest-memory index: --compact-occ plus a text-sampled suffix array read from <prefix>.tsa16 (built by `bwa-mem3 tsa16 <prefix>` or `index --low-memory`) in place of the index file's row samples; suffix-array samples of 1.8 GB rather than 3.3 GB on hg38, for more CPU than --compact-occ (a memory/runtime trade-off: measure it on your workload); alignment records byte-identical at the same suffix-array sampling (only @PG CL differs, since it records the flag; BWA3_LOW_MEMORY=1 leaves @PG unchanged; under --compat=bwa-mem2 a denser table staged with `shm -u` can change coordinates); exits with an error if <prefix>.tsa16 is missing or stale; refused for an index where a base occurs 2^32 times or more, which includes a human-scale --meth seed index (otherwise --meth needs its own <prefix>.meth.tsa16); an index staged in shared memory is attached in the layout it was staged with (`shm --low-memory` stages this one; a [W::] line says so when it differs); also set by BWA3_LOW_MEMORY=1, which takes precedence over --compact-occ [off]\n");
+    fprintf(stderr, "    --compact-occ  hold the FM-index occurrence checkpoints in a 32-byte compact layout instead of the index file's 64-byte one: half the table's memory (about 3 GB less on hg38), converted while the index loads; alignment records byte-identical for the same suffix-array sampling (only @PG CL differs, since it records the flag; BWA3_COMPACT_OCC=1 leaves @PG unchanged); seeding may be a little slower; an index staged in shared memory is attached in the layout it was staged with (`shm --compact-occ` stages this one; a [W::] line says so when it differs); also set by BWA3_COMPACT_OCC=1 [off]\n");
+    fprintf(stderr, "    --keep-contained-ext  opt out of the default contained-seed extension skip and run the reference extension path instead. By default (the staged extension) a seed on the diagonal of an earlier seed of its chain is held back, and on a read longer than 151 bp (BWA3_EXT_WIDE_MINLEN) every seed but its chain's first: the post-extension containment purge discards most of them unextended, and once it is about to keep one, that read's remaining held-back seeds are extended first (on aarch64, a read longer than 151 bp in up to three batches, BWA3_EXT_WAVES; BWA3_EXT_WIDE_MINLEN sets both lengths); the skip is byte-identical to the reference path on all read lengths and scorings, including under --meth and --compat, so this flag only adds extension work. Escape hatch / bit-exact A-B handle against older binaries [%s]\n", opt->skip_contained_ext? "off":"on");
     fprintf(stderr, "    --skip-contained-ext  DEPRECATED, accepted no-op: contained-seed skipping is now the default; pass --keep-contained-ext to opt out\n");
     fprintf(stderr, "    --max-extend-chains INT  cap chains extended per read to the top-INT by weight; ~23%% less alignment CPU, high-confidence placement unaffected; ignored for reads with >4096 chains; opt-in, NOT byte-identical (0 = off) [%d]\n", opt->max_extend_chains);
     fprintf(stderr, "    --adaptive-band  adaptive banded-SW: start tight and expand each pair to its chain-geometry band on long-extension reads; ~1.3x on medium reads (SBX ~240bp), no-op on short reads; kilobase-scale HiFi/ONT are not practical at default settings; opt-in, NOT byte-identical [%s]\n", opt->band_start? "on":"off");
@@ -1879,6 +2972,12 @@ static void usage(const mem_opt_t *opt)
     fprintf(stderr, "                  as a positional). When enabled, requires --rescue-kmer. Drops\n");
     fprintf(stderr, "                  rescues rather than shortening them, so it can lose alignments;\n");
     fprintf(stderr, "                  NOT part of --fast [off]\n");
+    fprintf(stderr, "    --max-rescue-window INT  skip each mate rescue whose reference window (the\n");
+    fprintf(stderr, "                  insert-size range plus the mate's length) is longer than INT bp;\n");
+    fprintf(stderr, "                  insert-size inference is unchanged. Drops rescues, so it can lose\n");
+    fprintf(stderr, "                  alignments; opt-in, NOT byte-identical, refused by --compat\n");
+    fprintf(stderr, "                  (0 = no cap) [%d]\n",
+            opt->max_rescue_window);
     fprintf(stderr, "    -S            skip mate rescue\n");
     fprintf(stderr, "    -P            skip pairing; mate rescue performed unless -S also in use\n");
     fprintf(stderr, "    --hic         map Hi-C reads; equivalent to -5SP (note: -P alone still runs\n");
@@ -1910,8 +3009,8 @@ static void usage(const mem_opt_t *opt)
     fprintf(stderr, "                  (run-specific); exclude it when comparing.\n");
     fprintf(stderr, "                  To stay byte-identical, --compat refuses bwa-mem3-only levers that\n");
     fprintf(stderr, "                  change alignments/MAPQ (--smem-dedup, --adaptive-band, --max-extend-chains,\n");
-    fprintf(stderr, "                  --min-ext-len, --rescue-kmer, --seed-order, --tie-break name,\n");
-    fprintf(stderr, "                  --alt-project), --md none\n");
+    fprintf(stderr, "                  --min-ext-len, --rescue-kmer, --max-rescue-window, --seed-order,\n");
+    fprintf(stderr, "                  --tie-break name, --alt-project), --md none\n");
     fprintf(stderr, "                  (the targets always write MD), and -u under bwa-mem2 (no XB:Z before\n");
     fprintf(stderr, "                  bwa 0.7.18); --fast and --meth are always refused.\n");
     fprintf(stderr, "                  Override the forceable ones with --compat-allow-divergent.\n");
@@ -2001,6 +3100,7 @@ static void usage(const mem_opt_t *opt)
     fprintf(stderr, "                 no proper-pair flag or mate rescue there. As in bwa/bwa-mem2. [inferred]\n");
     fprintf(stderr, "Methylation (--meth) options:\n");
     meth_opts_usage_shared(stderr);
+    meth_opts_usage_mapq(stderr);
     meth_opts_usage_mem_only(stderr);
     fprintf(stderr, "Supplementary MAPQ rescoring (fg-labs extension):\n");
     fprintf(stderr, "   --supp-rep-hard-cap INT\n");
@@ -2047,8 +3147,11 @@ static void usage(const mem_opt_t *opt)
     fprintf(stderr, "                 projection; MODE primary drops it, so no record, mate, SA or XA\n");
     fprintf(stderr, "                 names an ALT contig and the header has no ALT @SQ: a read left with\n");
     fprintf(stderr, "                 no hit is written unmapped, with OA:Z giving its best ALT hit. Needs\n");
-    fprintf(stderr, "                 a .alt sidecar. Incompatible with -j and --meth; --compat refuses it\n");
-    fprintf(stderr, "                 (override with --compat-allow-divergent) [off]\n");
+    fprintf(stderr, "                 a .alt sidecar. With --meth, both modes use the original PREFIX.alt\n");
+    fprintf(stderr, "                 for PREFIX or PREFIX.meth; conversion-blind MAPQ reprices source\n");
+    fprintf(stderr, "                 candidates before independent projection/selection and only lowers\n");
+    fprintf(stderr, "                 confidence at the emitted locus. Incompatible with -j; --compat\n");
+    fprintf(stderr, "                 refuses it (override with --compat-allow-divergent; not with --meth) [off]\n");
     fprintf(stderr, "   --alt-project-exclude-bed FILE\n");
     fprintf(stderr, "                 with --alt-project, skip each .alt alignment whose primary-assembly\n");
     fprintf(stderr, "                 footprint (the full reference span of its CIGAR: POS through its\n");
@@ -2079,39 +3182,53 @@ static void usage(const mem_opt_t *opt)
 /* D3 (--meth) only: load the ORIGINAL reference's bns + pac (un-converted, real
  * chrom names) from `prefix` as resident handles for the future extension/scoring
  * phase, distinct from the seed FM-index. Mirrors indexEle::bwa_idx_load_ele's
- * disk path (bns_restore then slurp the full .pac into memory and close fp_pac).
- * On a bns_restore or pac-allocation failure, frees any partial allocation,
- * leaves the out-params NULL, and returns -1. (An I/O error or short read during
- * the .pac slurp itself is fatal — pac_slurp_and_close aborts the process,
- * matching the seed-index loader.)
+ * disk path (restore metadata, validate, then slurp .pac and build the lookup).
+ * On a bns_restore or pac-allocation failure, or a .pac whose size does not
+ * match the .ann (bns_pac_fp_size_ok: inconsistent packed-reference length),
+ * frees any partial allocation, leaves the out-params NULL, and returns -1.
+ * An I/O error or short read during the .pac slurp itself is fatal —
+ * pac_slurp_and_close aborts the process, matching the seed-index loader.
  * `pread_workers` is the already-resolved worker count for the parallel .pac
  * slurp (as from index_load_threads); 1 reads serially. */
-static int meth_orig_ref_load_handles(const char *prefix,
+static int meth_orig_ref_load_handles(const char *prefix, const char *seed_prefix,
+                                      const bntseq_t *seed_bns, bool staged,
                                       bntseq_t **bns_out, uint8_t **pac_out,
                                       int pread_workers)
 {
     *bns_out = NULL;
     *pac_out = NULL;
-    bntseq_t *bns = bns_restore(prefix);
+    bntseq_t *bns = bns_restore_metadata(prefix);
     if (bns == NULL) {
         fprintf(stderr,
                 "ERROR: --meth could not load the original reference bns from "
                 "'%s.{amb,ann,pac}'\n", prefix);
         return -1;
     }
-    int64_t pac_bytes = bns->l_pac / 4 + 1;
-    uint8_t *pac = (uint8_t*) calloc(pac_bytes, 1);
-    if (pac == NULL) {
-        fprintf(stderr, "ERROR: --meth failed to allocate %lld bytes for the "
-                "original reference pac\n", (long long)pac_bytes);
+    const char *why = bns_meth_seed_mismatch(seed_bns, bns);
+    if (why != NULL) {
+        fprintf(stderr, "[E::load_index] the --meth seed index %s.* and original reference %s.* "
+                "have inconsistent %s. Rebuild both from the original FASTA with "
+                "`bwa-mem3 index --meth --force`. %s\n", seed_prefix, prefix, why,
+                staged ? "The seed is staged: first run `bwa-mem3 shm -d`, then rebuild and stage again." : "");
         bns_destroy(bns);
         return -1;
     }
-    /* bns_restore left .pac open in bns->fp_pac; slurp it whole (in parallel,
-     * same as the seed index) and close it. Shared with bwa_idx_load_ele. */
     char pac_path[PATH_MAX];
     bns_pac_path(pac_path, sizeof(pac_path), prefix);
+    if (!bns_pac_fp_size_ok("load_index", pac_path, bns->fp_pac, bns->l_pac)) {
+        bns_destroy(bns);
+        return -1;
+    }
+    const int64_t pac_bytes = bns->l_pac / 4 + 1;
+    uint8_t *pac = (uint8_t*)calloc(pac_bytes, 1);
+    if (pac == NULL) {
+        fprintf(stderr, "ERROR: --meth failed to allocate %lld bytes for the original reference pac\n",
+                (long long)pac_bytes);
+        bns_destroy(bns);
+        return -1;
+    }
     pac_slurp_and_close(&bns->fp_pac, pac_path, pac, pac_bytes, pread_workers);
+    bns_build_pos2rid(bns);
 
     *bns_out = bns;
     *pac_out = pac;
@@ -2136,14 +3253,19 @@ static void meth_orig_ref_free_handles(ktp_aux_t *aux)
 }
 
 /* Close the SE (and, if opened, PE) input readers that main_mem set up, so an
- * early error return taken *after* the readers are open does not leak them.
+ * early error return taken *after* the readers are open does not leak them --
+ * or exit: see below.
  * Mirrors the normal end-of-function teardown exactly; safe with the
  * zero-initialized handles (ko/ko2/fp/fp2 = 0, aux memset to 0), and the PE
  * branch is guarded on the PE reader actually existing. This runs on the
- * main thread during setup, before any worker threads spawn. */
-static void mem_close_input_readers(ktp_aux_t &aux, gzFile fp, gzFile fp2,
+ * main thread during setup, before any worker threads spawn. It first drops
+ * the first-slice prefetch (preread_discard), which does not return -- it
+ * _exits with status 1 -- if the prefetch is still reading, so callers run it
+ * after printing their error and before freeing opt. */
+static void mem_drop_inputs_or_exit(ktp_aux_t &aux, gzFile fp, gzFile fp2,
                                     void *ko, void *ko2)
 {
+    preread_discard();
     if (aux.legacy_reader) { kseq_destroy(aux.ks); err_gzclose(fp); }
     else { fast_kseq_destroy(aux.frks); fast_reader_close(aux.fr1); }
     kclose(ko);
@@ -2154,8 +3276,37 @@ static void mem_close_input_readers(ktp_aux_t &aux, gzFile fp, gzFile fp2,
     }
 }
 
+/* An error return from main_mem after the first-slice prefetch may have
+ * started and before main_mem opens the inputs itself: drop the prefetch
+ * (which may _exit, see preread_discard), then close the inputs it opened.
+ * The drop joins the thread before in.err and in.ko are read, which it
+ * writes, so it cannot be left to mem_drop_inputs_or_exit's own (then a
+ * no-op): reading them first would race with the thread. Callers run it after
+ * printing their error and before freeing opt, which the thread reads. */
+static void mem_drop_preread_or_exit(ktp_aux_t &aux, mem_inputs_t &in)
+{
+    preread_discard();
+    if (in.err == MEM_IN_OK && in.ko != NULL)
+        mem_drop_inputs_or_exit(aux, in.fp, in.fp2, in.ko, in.ko2);
+}
+
+/* BWA3_METH_S1_TEXT: 1 (default) lets --meth seeding compare unique matches
+ * with the seed text read through the original pac; 0 steps every walk, as
+ * before. Unset or empty keeps the default silently; any other value is
+ * reported and the default kept (bwa3_meth_s1_text_parse_env). Both paths
+ * give the same seeds. */
+static bool meth_s1_text_enabled()
+{
+    const char *e = getenv("BWA3_METH_S1_TEXT");
+    const int32_t v = bwa3_meth_s1_text_parse_env(e);
+    if (v == -2)
+        fprintf(stderr, "[W::bwa-mem3] ignoring BWA3_METH_S1_TEXT=%s (expected 0 or 1)\n", e);
+    return v != 0;
+}
+
 int main_mem(int argc, char *argv[])
 {
+    const double wall_main0 = realtime();   /* for the -v 4 wall line at the end */
     int          i, c, ignore_alt = 0, no_mt_io = 0, alt_project = 0;
     bool         alt_project_gap_set = false;
     const char  *alt_project_exclude_bed = NULL;
@@ -2167,6 +3318,8 @@ int main_mem(int argc, char *argv[])
                                                     * overridable --compat divergence guard from a
                                                     * hard error to a warning (see the guard below) */
     int          want_huge_pages           = 0;
+    int          want_compact_occ          = 0;   /* --compact-occ (or BWA3_COMPACT_OCC) */
+    int          want_low_memory           = 0;   /* --low-memory (or BWA3_LOW_MEMORY) */
     /* --chunk-cap: upper bound (bases) on the default `chunk_size * n_threads`
      * batch size. 0 = off, which is the DEFAULT and matches bwa and bwa-mem2
      * exactly (both compute `chunk_size * n_threads` with no cap). Capping
@@ -2272,7 +3425,6 @@ int main_mem(int argc, char *argv[])
     mem_opt_t    *opt, opt0;
     gzFile        fp = 0, fp2 = 0;
     void         *ko = 0, *ko2 = 0;
-    int           fd, fd2;
     mem_pestat_t  pes[4];
     ktp_aux_t     aux;
     bool          is_o       = 0;
@@ -2290,6 +3442,7 @@ int main_mem(int argc, char *argv[])
     memset(&opt0, 0, sizeof(mem_opt_t));
     meth_cli_t meth_cli;
     memset(&meth_cli, 0, sizeof(meth_cli));
+    meth_cli.mapq_supported = 1; // mem implements --meth-mapq (METH_LONG_OPTION_MAPQ below)
 
     /* Parse input arguments */
     // comment: added option '5' in the list
@@ -2318,6 +3471,8 @@ int main_mem(int argc, char *argv[])
         OPT_SMEM_DEDUP,
         OPT_FAST,
         OPT_HUGE_PAGES,
+        OPT_COMPACT_OCC,
+        OPT_LOW_MEMORY,
         OPT_SKIP_CONTAINED_EXT,   /* deprecated no-op (skipping is the default) */
         OPT_KEEP_CONTAINED_EXT,
         OPT_ADAPTIVE_BAND,
@@ -2331,6 +3486,7 @@ int main_mem(int argc, char *argv[])
         OPT_RESCUE_KMER,
         OPT_RESCUE_BAND,
         OPT_RESCUE_SKIP,
+        OPT_MAX_RESCUE_WINDOW,
         OPT_COHORT_RAMP_RATIO,
         OPT_COHORT_RAMP_FIRST,
         OPT_HIC,
@@ -2356,6 +3512,8 @@ int main_mem(int argc, char *argv[])
         {"ks-dedup",                 required_argument, 0, OPT_KS_DEDUP},
         {"fast",                     no_argument,       0, OPT_FAST},
         {"huge-pages",               no_argument,       0, OPT_HUGE_PAGES},
+        {"compact-occ",              no_argument,       0, OPT_COMPACT_OCC},
+        {"low-memory",               no_argument,       0, OPT_LOW_MEMORY},
         {"skip-contained-ext",       no_argument,       0, OPT_SKIP_CONTAINED_EXT},
         {"keep-contained-ext",       no_argument,       0, OPT_KEEP_CONTAINED_EXT},
         {"adaptive-band",            no_argument,       0, OPT_ADAPTIVE_BAND},
@@ -2367,12 +3525,14 @@ int main_mem(int argc, char *argv[])
         {"rescue-kmer",              optional_argument, 0, OPT_RESCUE_KMER},
         {"rescue-band",              required_argument, 0, OPT_RESCUE_BAND},
         {"rescue-skip",              optional_argument, 0, OPT_RESCUE_SKIP},
+        {"max-rescue-window",        required_argument, 0, OPT_MAX_RESCUE_WINDOW},
         {"cohort-ramp-ratio",        required_argument, 0, OPT_COHORT_RAMP_RATIO},
         {"cohort-ramp-first",        required_argument, 0, OPT_COHORT_RAMP_FIRST},
         {"extend-tie-frac",          required_argument, 0, OPT_EXTEND_TIE_FRAC},
         {"extend-tie-floor",         required_argument, 0, OPT_EXTEND_TIE_FLOOR},
         {"extend-csub",              no_argument,       0, OPT_EXTEND_CSUB},
         METH_LONG_OPTIONS_SHARED
+        METH_LONG_OPTION_MAPQ
         METH_LONG_OPTIONS_MEM_ONLY
         {"supp-rep-hard-cap",        required_argument, 0, OPT_SUPP_REP_HARD_CAP},
         {"proper-pair-from-emitted", no_argument,       0, OPT_PROPER_PAIR_FROM_EMITTED},
@@ -2401,7 +3561,27 @@ int main_mem(int argc, char *argv[])
     while ((c = getopt_long(argc, argv, "51qpaMCSPVYjuk:c:v:s:r:t:R:A:B:O:E:U:w:L:d:T:Q:D:m:I:N:W:x:G:h:y:K:X:H:o:f:z:",
                             long_opts, NULL)) >= 0)
     {
-        if (c == 'k') opt->min_seed_len = atoi(optarg), opt0.min_seed_len = 1;
+        if (c == 'k') {
+            /* -k is the minimum seed length, and min_seed_len also gates mate
+             * rescue (a hit is kept when its score reaches it). atoi() let 0,
+             * negatives and garbage through: at -k 0 the rescue kept an empty
+             * score-0 hit, which reached mem_reg2aln as a zero-length region
+             * and aborted. Reject anything that is not a complete positive
+             * integer. The upper bound is the rescue threshold's: -k times -A
+             * travels in the low 16 bits of ksw's xtra word, so check
+             * effective scoring holds the product to 0xffff, and nothing
+             * above 0xffff passes at any -A. */
+            int64_t v;
+            if (parse_bounded_i64(optarg, 1, 0xffff, &v) != 0) {
+                fprintf(stderr, "ERROR: -k minimum seed length must be a positive integer in 1..%d (got %s)\n",
+                        0xffff, optarg);
+                free(opt);
+                if (out_opened) fclose(aux.fp);
+                return 1;
+            }
+            opt->min_seed_len = (int)v;
+            opt0.min_seed_len = 1;
+        }
         else if (c == OPT_MIN_EXT_LEN) opt->min_ext_len = atoi(optarg), opt0.min_ext_len = 1;
         else if (c == OPT_MAX_EXTEND_CHAINS) opt->max_extend_chains = atoi(optarg), opt0.max_extend_chains = 1;
         else if (c == OPT_EXTEND_TIE_FRAC) {
@@ -2893,6 +4073,8 @@ int main_mem(int argc, char *argv[])
         }
         else if (c == OPT_FAST) fast = 1;
         else if (c == OPT_HUGE_PAGES) want_huge_pages = 1;
+        else if (c == OPT_COMPACT_OCC) want_compact_occ = 1;
+        else if (c == OPT_LOW_MEMORY) want_low_memory = 1;
         else if (c == OPT_PROPER_PAIR_FROM_EMITTED) opt->proper_pair_from_emitted = 1;
         else if (c == OPT_ALT_PROJECT) {
             /* keep-alt: lifted hits move, unliftable ALT hits stay on their ALT;
@@ -3011,6 +4193,21 @@ int main_mem(int argc, char *argv[])
             }
             opt->rescue_skip = v;
             opt0.rescue_skip = 1;
+        }
+        else if (c == OPT_MAX_RESCUE_WINDOW) {
+            /* Validated like --rescue-band: an atoi would read a typo or a negative as 0, which
+             * here means "no cap", so a run meant to drop long rescue windows would silently drop
+             * none. 0 is accepted as the explicit off. */
+            int64_t w = 0;
+            if (parse_bounded_i64(optarg, 0, MEM_MAX_RESCUE_WINDOW_MAX, &w) != 0) {
+                fprintf(stderr, "ERROR: --max-rescue-window requires an integer in "
+                                "0..%d bp (0 = no cap), got '%s'\n",
+                        MEM_MAX_RESCUE_WINDOW_MAX, optarg);
+                free(opt);
+                if (out_opened) fclose(aux.fp);
+                return 1;
+            }
+            opt->max_rescue_window = (int)w;
         }
         else if (c == OPT_CHUNK_CAP) {
             /* Validated the same way as --supp-rep-hard-cap below rather than via
@@ -3225,7 +4422,7 @@ int main_mem(int argc, char *argv[])
                 __func__, opt->n_threads, MAX_THREADS, MAX_THREADS);
         opt->n_threads = MAX_THREADS;
     }
-    mem_dedup_configure(dedup_mode_arg);   /* --dedup CLI > env BWAMEM3_DEDUP > default 'auto'; fatal on bad value */
+    mem_dedup_configure(dedup_mode_arg);   /* --dedup CLI (fatal on bad value) > env BWAMEM3_DEDUP (warns on bad value) > default 'auto' */
     mem_dedup_reads_configure(dedup_reads_mode_arg); /* --dedup-reads CLI > env BWAMEM3_DEDUP_READS > default 'auto'; fatal on bad value */
     ks_dedup_configure(ks_dedup_mode_arg);           /* --ks-dedup CLI > env BWA3_KS_DEDUP > default 'auto'; fatal on bad value */
     /* A stray word on the command line slides silently into a positional slot.
@@ -3264,9 +4461,9 @@ int main_mem(int argc, char *argv[])
         if (out_opened) fclose(aux.fp);
         return 1;
     }
-    if (alt_project && (ignore_alt || opt->meth_mode)) {
-        fprintf(stderr, "[E::%s] --alt-project cannot be combined with %s\n", __func__,
-                ignore_alt ? "-j (it needs the ALT contigs)" : "--meth");
+    if (alt_project && ignore_alt) {
+        fprintf(stderr, "[E::%s] --alt-project cannot be combined with -j "
+                        "(it needs the ALT contigs)\n", __func__);
         free(opt);
         if (out_opened)
             fclose(aux.fp);
@@ -3300,6 +4497,56 @@ int main_mem(int argc, char *argv[])
             return 1;
         }
     }
+    /* In --meth (D3) the canonical UX is "bwa-mem3 mem --meth ref.fa": we
+     * auto-append ".meth" to find the converted SEED FM-index built by
+     * "bwa-mem3 index --meth" (the original-alphabet index lives at the bare
+     * prefix and supplies BNS+PAC via FMI_search::set_meth_ref_prefix below).
+     * If the user already passed the ".meth" path directly, use it as-is. */
+    char c2t_ref[PATH_MAX];
+    char orig_ref_buf[PATH_MAX];
+    /* In --meth, the ORIGINAL (un-projected) reference prefix: supplies BNS+PAC
+     * for extension/coords (dual-index, set_meth_ref_prefix) and the
+     * .hdr/.dict sidecar for @SQ M5/UR enrichment. NULL outside --meth. */
+    const char *meth_orig_ref_prefix = NULL;
+    const char *ref_prefix = argv[optind];
+    const auto resolve_ref_prefix = [&]() {
+        if (opt->meth_mode) {
+            const char *suffix = ".meth";
+            size_t slen = strlen(suffix);
+            size_t alen = strlen(argv[optind]);
+            int already_c2t = (alen >= slen) &&
+                              (strcmp(argv[optind] + alen - slen, suffix) == 0);
+            if (!already_c2t) {
+                int n = snprintf(c2t_ref, sizeof(c2t_ref), "%s%s", argv[optind], suffix);
+                if (n <= 0 || (size_t)n >= sizeof(c2t_ref)) {
+                    fprintf(stderr, "ERROR: ref path too long for --meth\n");
+                    exit(EXIT_FAILURE);
+                }
+                ref_prefix = c2t_ref;
+                meth_orig_ref_prefix = argv[optind];
+            } else {
+                /* User passed the ".meth" seed-index path directly; recover the
+                 * original reference prefix by stripping the suffix so its
+                 * sidecar (not the seed index's) supplies @SQ identity tags. */
+                size_t base = alen - slen;
+                if (base < sizeof(orig_ref_buf)) {
+                    memcpy(orig_ref_buf, argv[optind], base);
+                    orig_ref_buf[base] = '\0';
+                    meth_orig_ref_prefix = orig_ref_buf;
+                } else {
+                    /* Every --meth run loads the original reference's bns and pac
+                     * (and --alt-project its .alt), so it cannot run without the
+                     * original prefix. */
+                    fprintf(stderr, "ERROR: reference path too long to derive the original "
+                                    "prefix that %s needs\n", alt_project ? "--alt-project" : "--meth");
+                    exit(EXIT_FAILURE);
+                }
+            }
+        }
+    };
+    // Projection needs the original prefix for preflight; other runs keep the old error order.
+    if (alt_project) resolve_ref_prefix();
+
     /* --alt-project reads <idxbase>.alt after the index loads (it needs the contig
      * names); check that the file is there first so a missing sidecar fails fast. */
     char alt_path[PATH_MAX];
@@ -3308,11 +4555,19 @@ int main_mem(int argc, char *argv[])
     bwa_hdr_primary_only = alt_project == 2;
     mem_alt_primary_demoted_reset();
     if (alt_project) {
-        bns_alt_path(alt_path, sizeof(alt_path), argv[optind]);  /* the path bns_restore reads */
+        // Projection and extension share the original namespace, never the doubled seed BNS.
+        const char *alt_prefix = opt->meth_mode ? meth_orig_ref_prefix : ref_prefix;
+        if (alt_prefix == NULL) {
+            fprintf(stderr, "[E::%s] --alt-project requires the original reference prefix\n", __func__);
+            free(opt);
+            if (out_opened) fclose(aux.fp);
+            return 1;
+        }
+        bns_alt_path(alt_path, sizeof(alt_path), alt_prefix);  /* the path bns_restore reads */
         if (access(alt_path, R_OK) != 0) {
             fprintf(stderr, "[E::%s] --alt-project needs %s.alt: %s (it reads the ALT contigs' "
                     "alignments to the primary assembly from that file, which must sit next to "
-                    "the index; drop --alt-project to align without it)\n", __func__, argv[optind],
+                    "the index; drop --alt-project to align without it)\n", __func__, alt_prefix,
                     strerror(errno));
             free(opt);
             if (out_opened)
@@ -3322,16 +4577,16 @@ int main_mem(int argc, char *argv[])
     }
 
     /* Resolve --bam-threads (the BGZF deflate pool for --bam output). Done here,
-     * after parsing, so n_threads and bam_level are final. Deflate work is fixed
-     * per output but alignment gets faster with -t, so the pool must scale with
-     * -t to keep the deflate hidden behind alignment: n_threads/8 tracks the
-     * measured plateau (~2 @ -t16, ~4 @ -t32, ~8 @ -t64) and stays a small
-     * fraction of the core budget. Only for compressed output (level 0 stores
-     * blocks, nothing to deflate). An explicit --bam-threads N -- including 0 --
-     * is always honoured; the sentinel -1 means "unset -> auto". */
+     * after parsing, so n_threads and bam_level are final; the rule is in
+     * bam_threads_default.h. An explicit --bam-threads N -- including 0 -- is
+     * always honoured; the sentinel -1 means "unset -> auto". */
     const int bam_threads_user_set = (opt->bam_threads >= 0);
-    if (!bam_threads_user_set)
-        opt->bam_threads = (opt->bam_level > 0) ? (opt->n_threads / 8) : 0;
+    opt->bam_threads = bam_threads_resolve(opt->bam_threads, opt->bam_level, opt->n_threads);
+    /* -v 4: the pool the BAM writer is given, so a test can see the default reach it
+     * (the records are the same for every pool size). */
+    if (bwa_verbose >= 4 && opt->bam_mode)
+        fprintf(stderr, "[0000] bam_threads: %d (--bam=%d, -t %d%s)\n", opt->bam_threads,
+                opt->bam_level, opt->n_threads, bam_threads_user_set ? ", set by --bam-threads" : ", default");
     /* --bam-threads only shapes the BAM writer; on the SAM text path there is no
      * BGZF writer to attach a pool to, so a user-set positive value is inert.
      * Say so rather than silently ignoring it. */
@@ -3341,16 +4596,16 @@ int main_mem(int argc, char *argv[])
             "is not BGZF-compressed).\n",
             opt->bam_threads);
     /* The only serial-deflate throughput trap left is a user *explicitly*
-     * forcing --bam-threads 0 at a compressing level (the auto path already
-     * relieves it, and at low -t auto resolves to 0 harmlessly because the
-     * short serial deflate hides behind the longer alignment). Warn once, from
+     * forcing --bam-threads 0 at a compressing level: unset, the pool has at
+     * least 2 threads at levels 1-3 and 4 at levels 4-9 (bam_threads_resolve),
+     * so only an explicit 0 deflates on the writer thread. Warn once, from
      * the resolved settings, placed after the positional-argument check so a
      * usage error is not preceded by a warning about output it never writes. */
     if (bam_threads_user_set && opt->bam_mode && opt->bam_level > 0 && opt->bam_threads == 0)
         fprintf(stderr,
             "WARNING: --bam=%d with --bam-threads 0 deflates BGZF on the single "
             "writer thread, usually the bottleneck for large compressed outputs. "
-            "Drop --bam-threads to auto-scale it (~n_threads/8), or pass a "
+            "Drop --bam-threads to size it from the level and -t, or pass a "
             "positive value.\n",
             opt->bam_level);
 
@@ -3484,8 +4739,8 @@ int main_mem(int argc, char *argv[])
      *
      * The contained-seed extension skip (skip_contained_ext, on by default) is
      * deliberately NOT a row: it is byte-identical to the reference extension
-     * path by proof (mem_skip_contained_ext_sound states the envelope, and the
-     * extension driver enforces it), so --compat keeps it like every other
+     * path by construction (the default staged extension) or, under
+     * BWA3_EXT_STAGED=0, by proof inside mem_skip_contained_ext_sound's envelope, so --compat keeps it like every other
      * byte-identical optimization -- there is nothing to refuse and nothing for
      * --compat-allow-divergent to allow. --keep-contained-ext remains the opt-out
      * under --compat too.
@@ -3521,6 +4776,7 @@ int main_mem(int argc, char *argv[])
             { opt->smem_dedup != 0,                   "--smem-dedup" },
             { opt->band_start != 0,                   "--adaptive-band" },
             { opt->rescue_kmer != 0,                  "--rescue-kmer" },
+            { opt->max_rescue_window != 0,            "--max-rescue-window" },
             { opt->supp_rep_hard_cap != 0,            "--supp-rep-hard-cap" },
             { opt->seed_emit_order != SEED_ORDER_OFF, "--seed-order" },
             { chunk_cap_set && chunk_cap > 0,         "--chunk-cap" },
@@ -3593,19 +4849,22 @@ int main_mem(int argc, char *argv[])
      * forced off here ("pin the reference extension path"), but the compat
      * policy is proof-based: a target keeps every optimization that is
      * byte-identical by construction or proven inside a code-enforced envelope,
-     * and drops only output shaping. The skip is proven (see
-     * mem_skip_contained_ext_sound in bwamem.cpp), and the extension driver
-     * itself falls back to the reference path outside the envelope, so the flag
+     * and drops only output shaping. The default staged extension
+     * (ext_staged_mode in bwamem.cpp) is byte-identical whatever the scoring.
+     * The older two-wave deferral, which runs only under BWA3_EXT_STAGED=0, is
+     * proven inside an envelope (mem_skip_contained_ext_sound), and the
+     * extension driver falls back to the reference path outside it, so the flag
      * is never load-bearing for soundness. Report that fallback once, so a run
-     * record explains why the skip is not in force. The flag is left set: the
-     * driver's own guard (two_wave) is what disables it. Read after every
+     * record explains why the skip is not in force there. The flag is left set:
+     * the driver's own guard (two_wave) is what disables it. Read after every
      * rejection above and before the --fast preset, like the audit lines.
      * -A is now held to 1..127 at parse, so this cannot fire from the command
      * line; it stays as a cheap report should that bound ever loosen. */
     if (opt->skip_contained_ext && !mem_skip_contained_ext_sound(opt))
-        fprintf(stderr, "[W::%s] contained-seed extension skip disabled: -A %d is negative, "
-                "outside the scoring its byte-identity proof covers; running the "
-                "reference extension path (output is unaffected)\n", __func__, opt->a);
+        fprintf(stderr, "[W::%s] -A %d is negative, outside the scoring the two-wave "
+                "contained-seed deferral's byte-identity proof covers: under BWA3_EXT_STAGED=0 "
+                "that deferral is off and the reference extension path runs (the default staged "
+                "extension does not depend on the scoring; output is unaffected)\n", __func__, opt->a);
     /* --compat with an @HD in -H: WARN, do not reject. Emitted only after every
      * rejection above (--fast, --meth, and the centralized divergence guard), so
      * a run that is about to be refused does not also collect a warning about how its
@@ -3809,52 +5068,7 @@ int main_mem(int argc, char *argv[])
                 __func__);
     }
 
-    /* In --meth (D3) the canonical UX is "bwa-mem3 mem --meth ref.fa": we
-     * auto-append ".meth" to find the converted SEED FM-index built by
-     * "bwa-mem3 index --meth" (the original-alphabet index lives at the bare
-     * prefix and supplies BNS+PAC via FMI_search::set_meth_ref_prefix below).
-     * If the user already passed the ".meth" path directly, use it as-is. */
-    char c2t_ref[PATH_MAX];
-    char orig_ref_buf[PATH_MAX];
-    /* In --meth, the ORIGINAL (un-projected) reference prefix: supplies BNS+PAC
-     * for extension/coords (dual-index, set_meth_ref_prefix) and the
-     * .hdr/.dict sidecar for @SQ M5/UR enrichment. NULL outside --meth. */
-    const char *meth_orig_ref_prefix = NULL;
-    const char *ref_prefix = argv[optind];
-    if (opt->meth_mode) {
-        const char *suffix = ".meth";
-        size_t slen = strlen(suffix);
-        size_t alen = strlen(argv[optind]);
-        int already_c2t = (alen >= slen) &&
-                          (strcmp(argv[optind] + alen - slen, suffix) == 0);
-        if (!already_c2t) {
-            int n = snprintf(c2t_ref, sizeof(c2t_ref), "%s%s", argv[optind], suffix);
-            if (n <= 0 || (size_t)n >= sizeof(c2t_ref)) {
-                fprintf(stderr, "ERROR: ref path too long for --meth\n");
-                exit(EXIT_FAILURE);
-            }
-            ref_prefix = c2t_ref;
-            meth_orig_ref_prefix = argv[optind];
-        } else {
-            /* User passed the ".meth" seed-index path directly; recover the
-             * original reference prefix by stripping the suffix so its
-             * sidecar (not the seed index's) supplies @SQ identity tags. */
-            size_t base = alen - slen;
-            if (base < sizeof(orig_ref_buf)) {
-                memcpy(orig_ref_buf, argv[optind], base);
-                orig_ref_buf[base] = '\0';
-                meth_orig_ref_prefix = orig_ref_buf;
-            } else {
-                /* Degenerate: the prefix doesn't fit. The original sidecar is
-                 * optional (the c2t index alone aligns), so warn and continue
-                 * without @SQ M5/UR enrichment rather than aborting. */
-                fprintf(stderr,
-                        "[bwa-mem3:--meth] WARNING: reference path too long to "
-                        "derive the original prefix; @SQ M5/UR enrichment "
-                        "skipped.\n");
-            }
-        }
-    }
+    if (!alt_project) resolve_ref_prefix();
 
     if (opt->seed_emit_order != SEED_ORDER_OFF)
         fprintf(stderr, "[M::%s] seed order: %s\n", __func__, seed_order_to_str(opt->seed_emit_order));
@@ -3923,10 +5137,11 @@ int main_mem(int argc, char *argv[])
      * inode), so leave them to the real open. Only names kopen() opens as
      * paths are checked: "-", a `<cmd`, http:// and ftp:// are left to it, and
      * under -p the second positional is ignored as before. The check opens
-     * nothing -- the real open and the reader's format sniff stay after the
-     * load, so stdin, a `<cmd` or a FIFO that is slow to start never holds the
-     * load up -- and a file that exists but cannot be opened (permissions) is
-     * still reported after the load.
+     * nothing -- the real open and the reader's format sniff run on the
+     * first-slice prefetch thread alongside the load (preread_main), or after
+     * the load without it, so stdin or a FIFO that is slow to start never holds
+     * the load up -- and a file that exists but cannot be opened (permissions)
+     * is still reported after the load.
      *
      * The messages and exit status are the ones the opens below use, so for a
      * confirmed missing path only the timing changes, and with it which
@@ -3984,11 +5199,274 @@ int main_mem(int argc, char *argv[])
         }
     }
 
+    /* BWA3_READS_2BIT is read once the options are parsed, so a bad value is
+     * reported only where it applies (--legacy-reader never packs, and a usage
+     * error stops first), and before the first-slice prefetch below, whose
+     * read step packs. */
+    if (!aux.legacy_reader) aux.pack_reads = mem_reads_2bit_enabled();
+
+    /* READS file operations: the inputs are opened by mem_open_inputs, on the
+     * first-slice prefetch thread while the index loads (preread_main), or on
+     * this thread after the load. Either way an open failure is reported after
+     * the load, where it always was; a missing path or a directory has already
+     * been reported above. */
+    mem_inputs_t in;
+    memset(&in, 0, sizeof(in));
+    in.aux = &aux;
+    in.fn1 = argv[optind + 1];
+    in.fn2 = (optind + 2 < argc) ? argv[optind + 2] : NULL;
+    /* -1 overrides both the default and an explicit decode-worker setting. */
+    if (!aux.legacy_reader && !no_mt_io)
+        in.bgzf_threads = bgzf_decode_threads(opt->n_threads,
+                                              (in.fn2 != NULL && !(opt->flag & MEM_F_PE)) ? 2 : 1);
+
+    /* The batch and cohort-slice settings. They depend only on the options, and
+     * they are fixed here, before the index load, because the first read step
+     * (preread_main) needs them. Their notices and warnings are held back
+     * (bseq_diag_printf) and printed where main_mem always printed them, after
+     * the output header. */
+    bseq_diag_t settings_notes;
+    memset(&settings_notes, 0, sizeof(settings_notes));
+    /* Freed on every return, including the early error returns below, which
+     * leave the notes unprinted as before (bseq_diag_free is idempotent). */
+    struct settings_notes_guard {
+        bseq_diag_t *d;
+        ~settings_notes_guard() { bseq_diag_free(d); }
+    } settings_notes_free = { &settings_notes };
+    bseq_diag_install(&settings_notes);
+    if (fixed_chunk_size > 0) {
+        /* -K: the user pinned the batch size (for reproducibility) — honor it
+         * exactly, never cap. */
+        aux.task_size = fixed_chunk_size;
+    } else {
+        /* Default batch size is chunk_size (~10M bases) per thread -- byte-for-byte
+         * the same formula as bwa (fastmap.c: `opt->chunk_size * opt->n_threads`)
+         * and bwa-mem2 v2.2.1 (fastmap.cpp: same), with NO cap.
+         *
+         * A cap is tempting: at very high -t a single chunk becomes enormous
+         * (10M * 192 ~= 1.9G bases), so the input is only ~3-4 chunks and the
+         * pipeline starves -- the first chunk's read and the last chunk's write
+         * overlap nothing (fill/drain). Measured on c8g.16xlarge / a
+         * 5M-read WGS slice, that costs ~1.6s of a 25.8s PROCESS() at -t 64.
+         *
+         * But capping RE-PARTITIONS THE INPUT, and the partition is not an
+         * implementation detail: mem_pestat() infers the insert-size distribution
+         * from whatever reads land in a batch (bwamem.cpp), and those percentile
+         * bounds feed pairing, mate rescue and MAPQ. Different batches => different
+         * pes => different output. Everything else in the aligner is batch-invariant
+         * (read ids come from the global n_processed counter, so the hash_64 tie
+         * breaks are stable), which makes mem_pestat the single reason a cap is
+         * observable at all -- and it is enough.
+         *
+         * A default cap of 256M therefore silently broke byte-identity with
+         * bwa/bwa-mem2 for every -t >= 26 (10M * 26 > 256M) -- ordinary production
+         * settings -- while looking safe because the benchmark aligns at -t 16,
+         * where the cap never engaged. So the cap is now OPT-IN:
+         *
+         *   default            no cap; identical batching to bwa/bwa-mem2 at any -t
+         *   --chunk-cap N      cap at N bases (0 = off)
+         *   --fast             implies --chunk-cap 256000000 (--fast already does
+         *                      not promise byte-identical output)
+         *   BWA_MEM3_CHUNK_CAP env override, for sweeps; wins over both
+         *
+         * If you want a specific batch size AND reproducibility, use -K: it pins
+         * the size exactly and is never capped (see the branch above), which also
+         * makes output independent of -t. */
+        int64_t cap = chunk_cap;
+        /* An unset or EMPTY value leaves the CLI/--fast cap alone -- atoll("") is
+         * 0, which would otherwise read as "no cap" and silently switch an
+         * explicit --chunk-cap off. A malformed value is reported rather than
+         * silently treated as 0 for the same reason: this variable changes how
+         * the input is partitioned, so a typo in it must not quietly change the
+         * output. Reported, not fatal -- unlike the --chunk-cap flag: an
+         * unusable sweep value should not stop a run when the documented
+         * default is still correct. */
+        const char *cap_env = getenv("BWA_MEM3_CHUNK_CAP");
+        if (cap_env && *cap_env) {
+            if (parse_bounded_i64(cap_env, 0, INT64_MAX, &cap) != 0)
+                bseq_diag_printf("WARNING: BWA_MEM3_CHUNK_CAP='%s' is not a "
+                                "non-negative integer; ignoring it and using "
+                                "chunk cap %lld\n", cap_env, (long long)cap);
+        }
+        int64_t scaled = (int64_t)opt->chunk_size * (int64_t)opt->n_threads;
+        aux.task_size = (cap > 0 && scaled > cap) ? cap : scaled;
+        if (cap > 0 && scaled > cap)
+            bseq_diag_printf("[M::%s] chunk cap engaged: batch %lld -> %lld bases; "
+                    "output is NOT byte-identical to bwa/bwa-mem2 at this -t\n",
+                    __func__, (long long)scaled, (long long)cap);
+    }
+    tprof[MISC][1] = opt->chunk_size = aux.actual_chunk_size = aux.task_size;
+
+    /* Cohort slicing. The first batch's read overlaps nothing -- the compute
+     * pipeline has nothing to chew on until it lands -- and with the cap now
+     * opt-in that first read is `chunk_size * n_threads` bases, the largest
+     * single unhidden cost in the run. Reading the FIRST cohort as a geometric
+     * ramp lets compute start on the first slice -- cohort_ramp_first bases,
+     * 16 Mbase by default, independent of -t -- while the rest is still
+     * arriving.
+     *
+     * This does not move the cohort boundary, so mem_pestat sees exactly the
+     * read set it would have seen otherwise and the output is unchanged. See
+     * the slice-target clamp in the read step for why the boundary is preserved
+     * even though each read overshoots its request.
+     *
+     * Steady-state cohorts stay single-slice: once the pipeline is full,
+     * read(N+1) already overlaps compute(N), so slicing them would only add
+     * kt_for passes and shrink the SIMD batches for no overlap gain. */
+    {
+        int64_t slices = cohort_slices;
+        /* Validated like BWA_MEM3_CHUNK_CAP, and non-fatal for the same reason
+         * (the documented default still applies): a bare atoll turns a typo into 0,
+         * which means "no slicing" -- silently disabling the thing the variable
+         * was set to configure. An empty value leaves the CLI/default alone. */
+        const char *cs_env = getenv("BWA_MEM3_COHORT_SLICES");
+        if (cs_env && *cs_env) {
+            if (parse_bounded_i64(cs_env, 0, COHORT_SLICES_MAX, &slices) != 0)
+                bseq_diag_printf("WARNING: BWA_MEM3_COHORT_SLICES='%s' is not an "
+                                "integer in 0..%d; ignoring it and using %lld\n",
+                        cs_env, (int)COHORT_SLICES_MAX, (long long)slices);
+        }
+        /* -p re-derives pairing from adjacency across the WHOLE array
+         * (bseq_classify carries has_last state), so a slice boundary between
+         * two mates would classify them as two SEs, change n_sep[], and shift
+         * the read-id base handed to the second mem_process_seqs. Classification
+         * must therefore precede alignment, which is incompatible with aligning
+         * slices early. Fall back to un-sliced cohorts. */
+        if (opt->flag & MEM_F_SMARTPE) {
+            if (slices > 0)
+                bseq_diag_printf("[M::%s] -p (smart pairing) is incompatible with "
+                        "cohort slicing; reading each batch in one slice\n", __func__);
+            slices = 0;
+        }
+        aux.cohort_slices = slices > 0 ? slices : 0;
+        /* Stress knob for test/regression/cohort_slice_identity.sh: slice every
+         * cohort, not just the first, so a small input exercises the accumulator
+         * and the boundary clamp many times over. Deliberately env-only -- it
+         * trades throughput for coverage and is not a mode users should pick. */
+        const char *sa_env = getenv("BWA_MEM3_COHORT_SLICE_ALL");
+        aux.cohort_slice_all = (sa_env && *sa_env && strcmp(sa_env, "0") != 0) ? 1 : 0;
+        if (aux.cohort_slice_all && aux.cohort_slices > 0)
+            bseq_diag_printf("[M::%s] BWA_MEM3_COHORT_SLICE_ALL set: slicing every "
+                    "cohort (stress mode; slower)\n", __func__);
+
+        /* Ramp growth ratio. Env override for sweeps, as with the slice count.
+         * A ratio at or below 1 would shrink the ramp rather than grow it, so it
+         * cannot reach the cohort at all; that is user error, not a mode, and the
+         * default is restored rather than reading the input in equal dribbles. */
+        double ramp_ratio = cohort_ramp_ratio;
+        const char *rr_env = getenv("BWA_MEM3_COHORT_RAMP_RATIO");
+        if (rr_env && *rr_env) {
+            /* Parsed exactly like --cohort-ramp-ratio, and for the same reason:
+             * atof() accepts a prefix, so '1.5x' silently becomes 1.5 and
+             * 'abc' becomes 0.0. The 0.0 case would at least surface via the
+             * `<= 1` guard below, but as a ratio the user never typed. Only
+             * PARSEABILITY is checked here -- the `<= 1` range check stays
+             * below, shared with the CLI value, because it is a documented
+             * fallback rather than an error. */
+            if (parse_full_double(rr_env, &ramp_ratio) != 0)
+                bseq_diag_printf("WARNING: BWA_MEM3_COHORT_RAMP_RATIO='%s' is not "
+                                "a number; ignoring it and using %.2f\n",
+                        rr_env, ramp_ratio);
+        }
+        /* Spelled as the negation of the ACCEPT condition, not `<= 1.0`, so NaN
+         * lands here too: strtod("nan") parses cleanly and every comparison
+         * against NaN is false, so `<= 1.0` would wave it through as a valid
+         * ratio. It would then poison the ramp -- prev * NaN is NaN, which is
+         * neither >= task_size nor convertible to int64_t, putting the ramp back
+         * on the undefined conversion the saturation in the read step exists to
+         * avoid. A ratio that cannot grow the ramp is user error either way. */
+        if (!(ramp_ratio > 1.0)) {
+            bseq_diag_printf("[M::%s] a cohort ramp ratio of %.3f would never grow "
+                    "the ramp to the cohort; using %.2f\n",
+                    __func__, ramp_ratio, cohort_ramp_ratio_default);
+            ramp_ratio = cohort_ramp_ratio_default;
+        }
+        aux.cohort_ramp_ratio = ramp_ratio;
+
+        /* First-slice size, also env-overridable for sweeps. 0 selects the old
+         * fractional shape (task_size / ratio^depth), which is what makes an
+         * exact A/B against the pre-absolute behaviour possible; negative is
+         * meaningless, so it is treated as 0 rather than silently clamped. */
+        int64_t ramp_first = cohort_ramp_first;
+        const char *rf_env = getenv("BWA_MEM3_COHORT_RAMP_FIRST");
+        if (rf_env && *rf_env) {
+            /* Validated exactly like --cohort-ramp-first. Without this, the env
+             * spelling reintroduces the bug the flag's validation exists to
+             * prevent: atoll("16M") is 16, a positive value, so
+             * BWA_MEM3_COHORT_RAMP_FIRST=16M would silently request a SIXTEEN
+             * BYTE first slice instead of 16 Mbases. Non-fatal here, unlike the
+             * flag -- the same choice BWA_MEM3_CHUNK_CAP and
+             * BWA_MEM3_COHORT_SLICES make above. */
+            if (parse_bounded_i64(rf_env, 0, INT64_MAX, &ramp_first) != 0)
+                bseq_diag_printf("WARNING: BWA_MEM3_COHORT_RAMP_FIRST='%s' is not "
+                                "a non-negative integer number of bases; ignoring "
+                                "it and using %lld\n",
+                        rf_env, (long long)ramp_first);
+        }
+        aux.cohort_ramp_first = ramp_first > 0 ? ramp_first : 0;
+    }
+    bseq_diag_install(NULL);
+
+    /* First-slice prefetch: open the inputs and run the first read step now,
+     * on their own thread, so both overlap the index load (preread_main;
+     * joined by the pipeline's first read step). Without the thread the inputs
+     * are opened after the load and the pipeline reads the first slice itself,
+     * as before. It is not used:
+     *  - under --legacy-reader, whose reader prints and exits on its own
+     *    (preread_t);
+     *  - under --profile: the stage profiler is armed after the load, and the
+     *    first chunk's read must be timed by it like every other;
+     *  - under --huge-pages: mimalloc's 1 GB-page reservation is sized for the
+     *    index and is open to every thread's allocations, so read buffers
+     *    allocated while the index loads could take pages meant for it.
+     *  - when an input is a `<cmd` producer or a URL (preread_eligible): their
+     *    open starts a process or prints, so it stays after the load.
+     * The invariant: a failed index load calls exit(), which runs static
+     * destructors while the thread may still be parsing (or blocked on a
+     * quiet input), so the thread must not touch anything exit() tears down. */
+    {
+        int want_preread = !aux.legacy_reader && !want_huge_pages && preread_eligible(&in);
+#ifdef STAGE_PROF
+        if (profile_path && profile_path[0]) want_preread = 0;
+#endif
+        if (want_preread) {
+            memset(&g_preread, 0, sizeof(g_preread));
+            g_preread.in = &in;
+            g_preread.hold = preread_hold_default(ref_prefix, &g_preread.hold_shm);
+            g_preread.started = (pthread_create(&g_preread.tid, NULL, preread_main, &g_preread) == 0);
+        }
+    }
+
     /* Load bwt2/FMI index */
     uint64_t tim = __rdtsc();
+    const double wall_index0 = realtime();
 
     fprintf(stderr, "* Ref file: %s\n", ref_prefix);
     aux.fmi = new FMI_search(ref_prefix);
+    /* Opt-in --compact-occ (or BWA3_COMPACT_OCC) and --low-memory (or
+     * BWA3_LOW_MEMORY), read here and nowhere else in the library. --compact-occ
+     * holds the occurrence checkpoints in the 32-byte compact layout;
+     * --low-memory is that plus the index's text-sampled suffix array,
+     * <prefix>.tsa16 (load_index exits with an error naming the command that
+     * builds it when the file is missing or stale). Chosen before load_index,
+     * for a disk load: an index staged in shared memory is attached in
+     * whichever layout it holds (load_index says so when that is not the
+     * requested one). Alignment records are byte-identical in all three for the
+     * same suffix-array sampling (see FMI_search::set_compact_occ). */
+    bool compact_env_set = false, low_env_set = false;
+    const bool low_env = FMI_search::low_memory_env(&low_env_set);
+    const bool compact_env = FMI_search::compact_occ_env(&compact_env_set);
+    if (low_env || want_low_memory) {
+        aux.fmi->set_low_memory(true);
+        fprintf(stderr, "[M::%s] low-memory index: compact checkpoints + text-sampled suffix array (%s)\n",
+                __func__, want_low_memory ? "--low-memory" : "BWA3_LOW_MEMORY");
+    } else if (compact_env || want_compact_occ) {
+        aux.fmi->set_compact_occ(true);
+        fprintf(stderr, "[M::%s] occurrence checkpoints: compact layout (%s)\n", __func__,
+                want_compact_occ ? "--compact-occ" : "BWA3_COMPACT_OCC");
+    }
+    aux.fmi->prefer_staged_layout(/*requested=*/want_compact_occ || compact_env_set ||
+                                  want_low_memory || low_env_set);
     /* D3 dual-index: the FM-index AND its BNS/PAC come from the `.meth` SEED prefix.
      * The seed BNS is required to decode seed positions into (seed contig, local pos,
      * strand): the seed reference has the f/r-doubled contig layout (r0,f0,r1,f1,...).
@@ -4006,6 +5484,7 @@ int main_mem(int argc, char *argv[])
     aux.fmi->load_index(/*load_pac=*/!opt->meth_mode, /*n_threads=*/opt->n_threads,
                         /*build_seed_jump=*/true,
                         want_huge_pages ? BWAMEM_HUGETLB_ON : BWAMEM_HUGETLB_OFF);
+    preread_go();   /* a first-slice read held for the load starts here */
     aux.shm_base = aux.fmi->shm_attached_base();
     /* Report the LOADED sample rate, not the compile-time SA_COMPX default:
      * a `bwa-mem3 index -u INT`-built index (or one attached from shm) can
@@ -4016,21 +5495,25 @@ int main_mem(int argc, char *argv[])
     fprintf(stderr, "* SA compression enabled with xfactor: %d\n", 1 << (int)aux.fmi->sa_compx);
     #endif
     tprof[FMI][0] += __rdtsc() - tim;
+    const double wall_index1 = realtime();
 
 #if SMEM_LOCKSTEP_N > 1
     /* Resolve the phase-2 SMEM lockstep width once, before the seeding workers
      * spawn: how many reads' FM-index walks the driver keeps in flight. Defaults
-     * to the compile-time SMEM_LOCKSTEP_N, or a host-tuned value on hosts that
-     * measured better wider (AMD Zen 5; lockstep_width.h); BWA3_SMEM_LOCKSTEP_N pins an explicit
-     * value, and BWA3_SMEM_LOCKSTEP_PROBE opts into a startup memory-level-
-     * parallelism probe that chases the just-loaded cp_occ checkpoint array
+     * to the per-CPU host default (lockstep_width.h: 32 on AMD Zen 5, the
+     * compile-time SMEM_LOCKSTEP_N on Intel, 12 on other hosts, never below
+     * SMEM_LOCKSTEP_N); BWA3_SMEM_LOCKSTEP_N pins an explicit value, and
+     * BWA3_SMEM_LOCKSTEP_PROBE opts into a startup memory-level-parallelism
+     * probe (floored at 16) that chases the just-loaded cp_occ checkpoint array
      * (opaque here: base, block count, block stride, and the byte offset of a
      * 64-bit word per block). Width changes scheduling only, never output. */
-    bwa3_init_smem_lockstep_width(
-        aux.fmi->cp_occ_data(),
-        aux.fmi->cp_occ_size_bytes() / (int64_t)sizeof(CP_OCC),
-        sizeof(CP_OCC),
-        offsetof(CP_OCC, one_hot_bwt_str));
+    {
+        const bool cpc = aux.fmi->compact_occ();
+        const size_t rec = cpc ? sizeof(CP_OCC_PLANES) : sizeof(CP_OCC);
+        const size_t woff = cpc ? offsetof(CP_OCC_PLANES, hi) : offsetof(CP_OCC, one_hot_bwt_str);
+        bwa3_init_smem_lockstep_width(aux.fmi->cp_occ_data(),
+                                      aux.fmi->cp_occ_size_bytes() / (int64_t)rec, rec, woff);
+    }
     if (bwa_verbose >= 3)
         fprintf(stderr, "[M::%s] phase-2 SMEM lockstep width: %d (width source: %s)\n",
                 __func__, g_smem_lockstep_n,
@@ -4046,14 +5529,30 @@ int main_mem(int argc, char *argv[])
          * or a BWA3_BWTSEED_LOCKSTEP_N pin): how many reads' cp_occ misses the driver
          * overlaps. Scheduling only. */
         bwa3_init_bwtseed_lockstep_width();
+        /* Whether the lockstep walks find their first minSeedLen bases right to
+         * left (a per-CPU and per-layout default, or a BWA3_BWTSEED_BWD_START
+         * pin; lockstep_width.h). Same seeds. */
+        bwa3_init_bwtseed_bwd_start(aux.fmi->compact_occ() ? 1 : 0);
         if (bwa_verbose >= 3) {
             const int32_t pin = bwa3_bwtseed_lockstep_parse_env(getenv("BWA3_BWTSEED_LOCKSTEP"));
-            fprintf(stderr, "[M::%s] third-pass bwtseed lockstep: %s (%s), width %d (width source: %s), threads %d\n",
+            /* The start is a lockstep-driver feature that reads the seed jump
+             * table: say so when neither runs, rather than report a setting that
+             * cannot take effect. */
+            char bwd[96];
+            if (!g_bwtseed_lockstep)
+                snprintf(bwd, sizeof bwd, "n/a (scalar driver)");
+            else
+                snprintf(bwd, sizeof bwd, "%s (%s%s)", g_bwtseed_bwd_start ? "on" : "off",
+                         bwa3_bwtseed_bwd_start_pinned() ? "BWA3_BWTSEED_BWD_START" : "host default",
+                         g_bwtseed_bwd_start && !aux.fmi->seed_jump_built()
+                             ? "; inactive: no seed jump table" : "");
+            fprintf(stderr, "[M::%s] third-pass bwtseed lockstep: %s (%s), width %d (width source: %s), threads %d, "
+                    "right-to-left start: %s\n",
                     __func__, g_bwtseed_lockstep ? "on" : "off",
                     (pin == 0 || pin == 1) ? "BWA3_BWTSEED_LOCKSTEP" : "default",
                     g_bwtseed_lockstep_n,
                     bwa3_lockstep_width_source_name(bwa3_bwtseed_lockstep_n_source()),
-                    opt->n_threads);
+                    opt->n_threads, bwd);
         }
     }
 #endif
@@ -4066,9 +5565,11 @@ int main_mem(int argc, char *argv[])
      * consumer yet (extension is behind the meth-mode checkpoint below); this is
      * a load-only building block. Freed on every exit path the seed index is. */
     if (opt->meth_mode && meth_orig_ref_prefix != NULL) {
-        if (meth_orig_ref_load_handles(meth_orig_ref_prefix,
+        if (meth_orig_ref_load_handles(meth_orig_ref_prefix, ref_prefix,
+                                       aux.fmi->idx->bns, aux.shm_base != NULL,
                                        &aux.meth_orig_bns, &aux.meth_orig_pac,
                                        index_load_threads(opt->n_threads)) != 0) {
+            mem_drop_preread_or_exit(aux, in);
             delete aux.fmi;
             free(opt);
             if (out_opened) fclose(aux.fp);
@@ -4077,6 +5578,19 @@ int main_mem(int argc, char *argv[])
         fprintf(stderr,
                 "[bwa-mem3:--meth] original reference bns/pac loaded for "
                 "extension (%d contig(s)).\n", aux.meth_orig_bns->n_seqs);
+        /* Seeding's unique-match text compare reads the seed text through the
+         * original pac (FMI_search::set_meth_s1_text), so the seed pac stays
+         * unloaded. BWA3_METH_S1_TEXT=0 steps every walk instead. */
+        if (meth_s1_text_enabled()) {
+            const char *why = nullptr;
+            if (aux.fmi->set_meth_s1_text(aux.meth_orig_bns, aux.meth_orig_pac, &why)) {
+                if (bwa_verbose >= 4)
+                    fprintf(stderr, "[M::%s] --meth seed text compare: on (original pac)\n", __func__);
+            } else if (bwa_verbose >= 2) {
+                fprintf(stderr, "[W::%s] --meth seed text compare off: %s; every seed walk "
+                        "steps the FM index (same output, slower)\n", __func__, why);
+            }
+        }
     }
 
     /* D3 (--meth, PR-3): the early-return seeding checkpoint is REMOVED — the
@@ -4145,10 +5659,20 @@ int main_mem(int argc, char *argv[])
      * opt->alt_lift only points at it. */
     std::unique_ptr<alt_lift_t, decltype(&alt_lift_destroy)> alt_lift(nullptr, alt_lift_destroy);
     if (alt_project) {
+        const bntseq_t *alt_bns = opt->meth_mode ? aux.meth_orig_bns : aux.fmi->idx->bns;
+        if (alt_bns == NULL) {
+            fprintf(stderr, "[E::%s] --alt-project requires the original reference metadata\n", __func__);
+            mem_drop_preread_or_exit(aux, in);
+            meth_orig_ref_free_handles(&aux);
+            delete aux.fmi;
+            free(opt);
+            if (out_opened) fclose(aux.fp);
+            return 1;
+        }
         alt_lift_exclude_stats_t exclude_stats = {};
         if (alt_project_exclude_bed) {
             char exclude_error[512];
-            alt_lift.reset(alt_lift_load_excluded(alt_path, aux.fmi->idx->bns, alt_project_exclude_bed,
+            alt_lift.reset(alt_lift_load_excluded(alt_path, alt_bns, alt_project_exclude_bed,
                                                   &exclude_stats, exclude_error, sizeof(exclude_error)));
             bool refused = true;
             if (!alt_lift)
@@ -4176,6 +5700,8 @@ int main_mem(int argc, char *argv[])
             else
                 refused = false;
             if (refused) {
+                mem_drop_preread_or_exit(aux, in);
+                meth_orig_ref_free_handles(&aux);
                 delete aux.fmi;
                 free(opt);
                 if (out_opened)
@@ -4183,7 +5709,7 @@ int main_mem(int argc, char *argv[])
                 return 1;
             }
         } else {
-            alt_lift.reset(alt_lift_load(alt_path, aux.fmi->idx->bns));
+            alt_lift.reset(alt_lift_load(alt_path, alt_bns));
         }
         if (!alt_lift || alt_lift->n_lift == 0) {
             if (!alt_lift)
@@ -4192,6 +5718,8 @@ int main_mem(int argc, char *argv[])
                 fprintf(stderr, "[E::%s] --alt-project: no ALT contig in %s has a usable alignment "
                         "(see any [W::alt_lift_load] warnings above for the lines it skipped)\n",
                         __func__, alt_path);
+            mem_drop_preread_or_exit(aux, in);
+            meth_orig_ref_free_handles(&aux);
             delete aux.fmi;
             free(opt);
             if (out_opened)
@@ -4220,98 +5748,37 @@ int main_mem(int argc, char *argv[])
         for (i = 0; i < aux.meth_orig_bns->n_seqs; ++i)
             aux.meth_orig_bns->anns[i].is_alt = 0;
 
-    /* READS file operations */
-    ko = kopen(argv[optind + 1], &fd);
-	if (ko == 0) {
-		fprintf(stderr, "[E::%s] fail to open file `%s'.\n", __func__, argv[optind + 1]);
+    /* READS file operations: open the inputs here, after the index and the
+     * --meth original reference have loaded, as main_mem always has, or take
+     * them from the prefetch thread, which opened them during the load
+     * (mem_open_inputs), and report a failure. */
+    if (g_preread.started) preread_wait_open();
+    else mem_open_inputs(&in);
+    ko = in.ko; ko2 = in.ko2; fp = in.fp; fp2 = in.fp2;
+    if (in.err != MEM_IN_OK) {
+        preread_join();   /* the thread returns once the open fails */
+        if (in.err == MEM_IN_OPEN1)
+            fprintf(stderr, "[E::%s] fail to open file `%s'.\n", __func__, in.fn1);
+        else if (in.err == MEM_IN_OPEN2)
+            fprintf(stderr, "[E::%s] failed to open file `%s'.\n", __func__, in.fn2);
+        else if (in.err == MEM_IN_GZ2)
+            fprintf(stderr, "[E::%s] fail to open file `%s'.\n", __func__, in.fn2);
+        else   /* MEM_IN_READER1, MEM_IN_READER2 */
+            fprintf(stderr, "[E::%s] %s\n", __func__, in.fr_err ? in.fr_err : "failed to open input");
         free(opt);
-        if (out_opened)
-            fclose(aux.fp);
+        if (out_opened) fclose(aux.fp);
         delete aux.fmi;
-        // kclose(ko);
         return 1;
     }
-    // fp = gzopen(argv[optind + 1], "r");
-    if (aux.legacy_reader) {
-        fp = gzdopen(fd, "r");
-        if (fp == NULL) {
-            fprintf(stderr, "[E::%s] fail to open file `%s'.\n", __func__, argv[optind + 1]);
-            free(opt);
-            if (out_opened) fclose(aux.fp);
-            delete aux.fmi;
-            close(fd);   // gzdopen failed, so nothing else owns fd; kclose does not close it
-            kclose(ko);
-            return 1;
-        }
-        aux.ks = kseq_init(fp);
-    } else {
-        const char *fr_err = NULL;
-        aux.fr1 = fast_reader_dopen(fd, &fr_err);
-        if (aux.fr1 == NULL) {
-            fprintf(stderr, "[E::%s] %s\n", __func__, fr_err ? fr_err : "failed to open input");
-            free(opt);
-            if (out_opened) fclose(aux.fp);
-            delete aux.fmi;
-            kclose(ko);
-            return 1;
-        }
-        aux.frks = fast_kseq_init(aux.fr1);
-    }
+    if (in.pe_ignored)
+        fprintf(stderr, "[W::%s] when '-p' is in use, the second query file is ignored.\n",
+                __func__);
 
-    // PAIRED_END
-    /* Handling Paired-end reads */
-    aux.ks2 = 0;
-    if (optind + 2 < argc) {
-        if (opt->flag & MEM_F_PE) {
-            fprintf(stderr, "[W::%s] when '-p' is in use, the second query file is ignored.\n",
-                    __func__);
-        }
-        else
-        {
-            ko2 = kopen(argv[optind + 2], &fd2);
-            if (ko2 == 0) {
-                fprintf(stderr, "[E::%s] failed to open file `%s'.\n", __func__, argv[optind + 2]);
-                free(opt);
-                // kclose(ko) below owns and frees the handle; a free(ko) here
-                // would make that a use-after-free + double free.
-                if (aux.legacy_reader) { err_gzclose(fp); kseq_destroy(aux.ks); }
-                else { fast_kseq_destroy(aux.frks); fast_reader_close(aux.fr1); }
-                if (out_opened)
-                    fclose(aux.fp);
-                delete aux.fmi;
-                kclose(ko);
-                // kclose(ko2);
-                return 1;
-            }
-            if (aux.legacy_reader) {
-                fp2 = gzdopen(fd2, "r");
-                if (fp2 == NULL) {
-                    fprintf(stderr, "[E::%s] fail to open file `%s'.\n", __func__, argv[optind + 2]);
-                    free(opt);
-                    err_gzclose(fp); kseq_destroy(aux.ks);
-                    if (out_opened) fclose(aux.fp);
-                    delete aux.fmi; kclose(ko);
-                    close(fd2);   // gzdopen failed, so nothing else owns fd2; kclose does not close it
-                    kclose(ko2);
-                    return 1;
-                }
-                aux.ks2 = kseq_init(fp2);
-            } else {
-                const char *fr_err2 = NULL;
-                aux.fr2 = fast_reader_dopen(fd2, &fr_err2);
-                if (aux.fr2 == NULL) {
-                    fprintf(stderr, "[E::%s] %s\n", __func__, fr_err2 ? fr_err2 : "failed to open input");
-                    free(opt);
-                    fast_kseq_destroy(aux.frks); fast_reader_close(aux.fr1);
-                    if (out_opened) fclose(aux.fp);
-                    delete aux.fmi; kclose(ko); kclose(ko2);
-                    return 1;
-                }
-                aux.frks2 = fast_kseq_init(aux.fr2);
-            }
-            opt->flag |= MEM_F_PE;
-        }
-    }
+    /* Reject a bad SAM-item override before opening output or aligning ordinary
+     * paired input. Smart pairing may classify every read as single-end, so it
+     * resolves the override only if a classified PE pass actually needs it. */
+    if (!(opt->flag & MEM_F_SMARTPE) && !mem_cohort_emits_in_align(opt, aux.pes0))
+        (void) mem_xbatch_sam_resolve(0);
 
     /* Look up optional per-index header records (<prefix>.hdr or
      * <baseprefix>.dict) once and route them into both output paths. The
@@ -4382,9 +5849,9 @@ int main_mem(int argc, char *argv[])
          * silently corrupt coordinates. */
         if (aux.meth_orig_bns == NULL || aux.meth_orig_pac == NULL) {
             fprintf(stderr, "ERROR: meth: original reference (bns/pac) not loaded\n");
+            mem_drop_inputs_or_exit(aux, fp, fp2, ko, ko2);
             free(opt);
             delete aux.fmi;
-            mem_close_input_readers(aux, fp, fp2, ko, ko2);
             return 1;
         }
         g_meth_orig_pac = aux.meth_orig_pac;
@@ -4404,9 +5871,9 @@ int main_mem(int argc, char *argv[])
          * un-converted ref fold. */
         if (aux.meth_orig_bns == NULL || aux.meth_orig_pac == NULL) {
             fprintf(stderr, "ERROR: meth: original reference (bns/pac) not loaded\n");
+            mem_drop_inputs_or_exit(aux, fp, fp2, ko, ko2);
             free(opt);
             delete aux.fmi;
-            mem_close_input_readers(aux, fp, fp2, ko, ko2);
             return 1;
         }
         g_meth_orig_pac = aux.meth_orig_pac;
@@ -4416,18 +5883,28 @@ int main_mem(int argc, char *argv[])
          * the writer enriches each @SQ with its M5/UR tags and forwards
          * @CO/@PG/@RG provenance, except an @RG/@PG that hdr_line redeclares
          * by ID. */
+        errno = 0;
         g_meth_bam_writer = meth_bam_writer_open(meth_out_path, aux.meth_orig_bns,
                                                  bwa_pg, NULL,
                                                  hdr_line, meth_orig_hdr_lines,
                                                  opt->bam_mode, opt->bam_level,
                                                  opt->bam_threads);
+#ifndef DISABLE_OUTPUT
+        /* --meth writes SAM text through htslib, whose output buffer is st_blksize (4 KiB for
+         * a file or pipe): one write(2) per 4 KiB on the write step. Give it the plain SAM
+         * path's buffer (BWA_MEM3_OUT_BUFFER, above). A BAM container keeps htslib's. */
+        if (g_meth_bam_writer != NULL && !opt->bam_mode)
+            meth_bam_writer_set_text_buffer(g_meth_bam_writer, mem_sam_out_buffer_bytes());
+#endif
         if (g_meth_bam_writer == NULL) {
-            fprintf(stderr, "ERROR: meth: failed to open %s writer for '%s'\n",
-                    opt->bam_mode ? "BAM" : "SAM", meth_out_path);
+            /* Opening also writes the header, so a full disk fails here on a small run. */
+            fprintf(stderr, "ERROR: meth: failed to open or write the %s output '%s': %s\n",
+                    opt->bam_mode ? "BAM" : "SAM", meth_out_path,
+                    bwa_output_strerror("unknown error"));
             g_meth_orig_pac = NULL;
+            mem_drop_inputs_or_exit(aux, fp, fp2, ko, ko2);
             free(opt);
             delete aux.fmi;
-            mem_close_input_readers(aux, fp, fp2, ko, ko2);
             return 1;
         }
     } else if (opt->bam_mode) {
@@ -4435,15 +5912,18 @@ int main_mem(int argc, char *argv[])
         extern char *bwa_pg;
         /* Same header as the SAM path (bwa_build_sam_hdr), which also
          * applies the -H @SQ precedence over the index sidecar. */
+        errno = 0;
         bam_writer = bam_writer_open(bam_path, aux.fmi->idx->bns,
                                      idx_hdr_lines, hdr_line,
                                      bwa_pg, opt->bam_level, opt->compat,
                                      opt->bam_threads);
         if (bam_writer == NULL) {
-            fprintf(stderr, "ERROR: failed to open BAM writer at '%s'\n", bam_path);
+            /* Opening also writes the header, so a full disk can fail here. */
+            fprintf(stderr, "ERROR: failed to open BAM writer at '%s': %s\n", bam_path,
+                    bwa_output_strerror("unknown error"));
+            mem_drop_inputs_or_exit(aux, fp, fp2, ko, ko2);
             free(opt);
             delete aux.fmi;
-            mem_close_input_readers(aux, fp, fp2, ko, ko2);
             return 1;
         }
         aux.bam_writer = bam_writer;
@@ -4453,188 +5933,36 @@ int main_mem(int argc, char *argv[])
             aux.fp = fopen(out_path, "w");
             if (aux.fp == NULL) {
                 fprintf(stderr, "Error: can't open %s output file\n", out_path);
+                mem_drop_inputs_or_exit(aux, fp, fp2, ko, ko2);
                 free(opt);
                 delete aux.fmi;
-                mem_close_input_readers(aux, fp, fp2, ko, ko2);
                 return 1;
             }
             out_opened = true;
+            g_sam_out_name = out_path;
         }
+        mem_set_sam_out_buffer(aux.fp);
         bwa_print_sam_hdr2(aux.fmi->idx->bns, idx_hdr_lines, hdr_line, aux.fp,
-                           opt->compat);
+                           opt->compat, g_sam_out_name);
     }
 #endif
 
-    if (fixed_chunk_size > 0) {
-        /* -K: the user pinned the batch size (for reproducibility) — honor it
-         * exactly, never cap. */
-        aux.task_size = fixed_chunk_size;
-    } else {
-        /* Default batch size is chunk_size (~10M bases) per thread -- byte-for-byte
-         * the same formula as bwa (fastmap.c: `opt->chunk_size * opt->n_threads`)
-         * and bwa-mem2 v2.2.1 (fastmap.cpp: same), with NO cap.
-         *
-         * A cap is tempting: at very high -t a single chunk becomes enormous
-         * (10M * 192 ~= 1.9G bases), so the input is only ~3-4 chunks and the
-         * pipeline starves -- the first chunk's read and the last chunk's write
-         * overlap nothing (fill/drain). Measured on c8g.16xlarge / a
-         * 5M-read WGS slice, that costs ~1.6s of a 25.8s PROCESS() at -t 64.
-         *
-         * But capping RE-PARTITIONS THE INPUT, and the partition is not an
-         * implementation detail: mem_pestat() infers the insert-size distribution
-         * from whatever reads land in a batch (bwamem.cpp), and those percentile
-         * bounds feed pairing, mate rescue and MAPQ. Different batches => different
-         * pes => different output. Everything else in the aligner is batch-invariant
-         * (read ids come from the global n_processed counter, so the hash_64 tie
-         * breaks are stable), which makes mem_pestat the single reason a cap is
-         * observable at all -- and it is enough.
-         *
-         * A default cap of 256M therefore silently broke byte-identity with
-         * bwa/bwa-mem2 for every -t >= 26 (10M * 26 > 256M) -- ordinary production
-         * settings -- while looking safe because the benchmark aligns at -t 16,
-         * where the cap never engaged. So the cap is now OPT-IN:
-         *
-         *   default            no cap; identical batching to bwa/bwa-mem2 at any -t
-         *   --chunk-cap N      cap at N bases (0 = off)
-         *   --fast             implies --chunk-cap 256000000 (--fast already does
-         *                      not promise byte-identical output)
-         *   BWA_MEM3_CHUNK_CAP env override, for sweeps; wins over both
-         *
-         * If you want a specific batch size AND reproducibility, use -K: it pins
-         * the size exactly and is never capped (see the branch above), which also
-         * makes output independent of -t. */
-        int64_t cap = chunk_cap;
-        /* An unset or EMPTY value leaves the CLI/--fast cap alone -- atoll("") is
-         * 0, which would otherwise read as "no cap" and silently switch an
-         * explicit --chunk-cap off. A malformed value is reported rather than
-         * silently treated as 0 for the same reason: this variable changes how
-         * the input is partitioned, so a typo in it must not quietly change the
-         * output. Reported, not fatal -- unlike the --chunk-cap flag, the index
-         * is already loaded here, and an unusable sweep value should not throw
-         * that work away when the documented default is still correct. */
-        const char *cap_env = getenv("BWA_MEM3_CHUNK_CAP");
-        if (cap_env && *cap_env) {
-            if (parse_bounded_i64(cap_env, 0, INT64_MAX, &cap) != 0)
-                fprintf(stderr, "WARNING: BWA_MEM3_CHUNK_CAP='%s' is not a "
-                                "non-negative integer; ignoring it and using "
-                                "chunk cap %lld\n", cap_env, (long long)cap);
-        }
-        int64_t scaled = (int64_t)opt->chunk_size * (int64_t)opt->n_threads;
-        aux.task_size = (cap > 0 && scaled > cap) ? cap : scaled;
-        if (cap > 0 && scaled > cap)
-            fprintf(stderr, "[M::%s] chunk cap engaged: batch %lld -> %lld bases; "
-                    "output is NOT byte-identical to bwa/bwa-mem2 at this -t\n",
-                    __func__, (long long)scaled, (long long)cap);
-    }
-    tprof[MISC][1] = opt->chunk_size = aux.actual_chunk_size = aux.task_size;
+    /* The batch and cohort-slice notices, held back above. */
+    bseq_diag_replay(&settings_notes);
+    bseq_diag_free(&settings_notes);
 
-    /* Cohort slicing. The first batch's read overlaps nothing -- the compute
-     * pipeline has nothing to chew on until it lands -- and with the cap now
-     * opt-in that first read is `chunk_size * n_threads` bases, the largest
-     * single unhidden cost in the run. Reading the FIRST cohort as a geometric
-     * ramp lets compute start on the first slice -- cohort_ramp_first bases,
-     * 16 Mbase by default, independent of -t -- while the rest is still
-     * arriving.
-     *
-     * This does not move the cohort boundary, so mem_pestat sees exactly the
-     * read set it would have seen otherwise and the output is unchanged. See
-     * the slice-target clamp in the read step for why the boundary is preserved
-     * even though each read overshoots its request.
-     *
-     * Steady-state cohorts stay single-slice: once the pipeline is full,
-     * read(N+1) already overlaps compute(N), so slicing them would only add
-     * kt_for passes and shrink the SIMD batches for no overlap gain. */
-    {
-        int64_t slices = cohort_slices;
-        /* Validated like BWA_MEM3_CHUNK_CAP, and non-fatal for the same reason
-         * (the index is already loaded here): a bare atoll turns a typo into 0,
-         * which means "no slicing" -- silently disabling the thing the variable
-         * was set to configure. An empty value leaves the CLI/default alone. */
-        const char *cs_env = getenv("BWA_MEM3_COHORT_SLICES");
-        if (cs_env && *cs_env) {
-            if (parse_bounded_i64(cs_env, 0, COHORT_SLICES_MAX, &slices) != 0)
-                fprintf(stderr, "WARNING: BWA_MEM3_COHORT_SLICES='%s' is not an "
-                                "integer in 0..%d; ignoring it and using %lld\n",
-                        cs_env, (int)COHORT_SLICES_MAX, (long long)slices);
-        }
-        /* -p re-derives pairing from adjacency across the WHOLE array
-         * (bseq_classify carries has_last state), so a slice boundary between
-         * two mates would classify them as two SEs, change n_sep[], and shift
-         * the read-id base handed to the second mem_process_seqs. Classification
-         * must therefore precede alignment, which is incompatible with aligning
-         * slices early. Fall back to un-sliced cohorts. */
-        if (opt->flag & MEM_F_SMARTPE) {
-            if (slices > 0)
-                fprintf(stderr, "[M::%s] -p (smart pairing) is incompatible with "
-                        "cohort slicing; reading each batch in one slice\n", __func__);
-            slices = 0;
-        }
-        aux.cohort_slices = slices > 0 ? slices : 0;
-        /* Stress knob for test/regression/cohort_slice_identity.sh: slice every
-         * cohort, not just the first, so a small input exercises the accumulator
-         * and the boundary clamp many times over. Deliberately env-only -- it
-         * trades throughput for coverage and is not a mode users should pick. */
-        const char *sa_env = getenv("BWA_MEM3_COHORT_SLICE_ALL");
-        aux.cohort_slice_all = (sa_env && *sa_env && strcmp(sa_env, "0") != 0) ? 1 : 0;
-        if (aux.cohort_slice_all && aux.cohort_slices > 0)
-            fprintf(stderr, "[M::%s] BWA_MEM3_COHORT_SLICE_ALL set: slicing every "
-                    "cohort (stress mode; slower)\n", __func__);
-
-        /* Ramp growth ratio. Env override for sweeps, as with the slice count.
-         * A ratio at or below 1 would shrink the ramp rather than grow it, so it
-         * cannot reach the cohort at all; that is user error, not a mode, and the
-         * default is restored rather than reading the input in equal dribbles. */
-        double ramp_ratio = cohort_ramp_ratio;
-        const char *rr_env = getenv("BWA_MEM3_COHORT_RAMP_RATIO");
-        if (rr_env && *rr_env) {
-            /* Parsed exactly like --cohort-ramp-ratio, and for the same reason:
-             * atof() accepts a prefix, so '1.5x' silently becomes 1.5 and
-             * 'abc' becomes 0.0. The 0.0 case would at least surface via the
-             * `<= 1` guard below, but as a ratio the user never typed. Only
-             * PARSEABILITY is checked here -- the `<= 1` range check stays
-             * below, shared with the CLI value, because it is a documented
-             * fallback rather than an error. */
-            if (parse_full_double(rr_env, &ramp_ratio) != 0)
-                fprintf(stderr, "WARNING: BWA_MEM3_COHORT_RAMP_RATIO='%s' is not "
-                                "a number; ignoring it and using %.2f\n",
-                        rr_env, ramp_ratio);
-        }
-        /* Spelled as the negation of the ACCEPT condition, not `<= 1.0`, so NaN
-         * lands here too: strtod("nan") parses cleanly and every comparison
-         * against NaN is false, so `<= 1.0` would wave it through as a valid
-         * ratio. It would then poison the ramp -- prev * NaN is NaN, which is
-         * neither >= task_size nor convertible to int64_t, putting the ramp back
-         * on the undefined conversion the saturation in the read step exists to
-         * avoid. A ratio that cannot grow the ramp is user error either way. */
-        if (!(ramp_ratio > 1.0)) {
-            fprintf(stderr, "[M::%s] a cohort ramp ratio of %.3f would never grow "
-                    "the ramp to the cohort; using %.2f\n",
-                    __func__, ramp_ratio, cohort_ramp_ratio_default);
-            ramp_ratio = cohort_ramp_ratio_default;
-        }
-        aux.cohort_ramp_ratio = ramp_ratio;
-
-        /* First-slice size, also env-overridable for sweeps. 0 selects the old
-         * fractional shape (task_size / ratio^depth), which is what makes an
-         * exact A/B against the pre-absolute behaviour possible; negative is
-         * meaningless, so it is treated as 0 rather than silently clamped. */
-        int64_t ramp_first = cohort_ramp_first;
-        const char *rf_env = getenv("BWA_MEM3_COHORT_RAMP_FIRST");
-        if (rf_env && *rf_env) {
-            /* Validated exactly like --cohort-ramp-first. Without this, the env
-             * spelling reintroduces the bug the flag's validation exists to
-             * prevent: atoll("16M") is 16, a positive value, so
-             * BWA_MEM3_COHORT_RAMP_FIRST=16M would silently request a SIXTEEN
-             * BYTE first slice instead of 16 Mbases. Non-fatal here, unlike the
-             * flag, because the index is already loaded by this point -- same
-             * choice BWA_MEM3_CHUNK_CAP and BWA_MEM3_COHORT_SLICES make above. */
-            if (parse_bounded_i64(rf_env, 0, INT64_MAX, &ramp_first) != 0)
-                fprintf(stderr, "WARNING: BWA_MEM3_COHORT_RAMP_FIRST='%s' is not "
-                                "a non-negative integer number of bases; ignoring "
-                                "it and using %lld\n",
-                        rf_env, (long long)ramp_first);
-        }
-        aux.cohort_ramp_first = ramp_first > 0 ? ramp_first : 0;
+    /* -v 4 only, like cohort_reserve: lets a test tell that the BGZF decode
+     * workers started (or not), which the output and the default stderr never
+     * show. Printed here, on this thread, after the output is open: the
+     * prefetch thread may still be starting them (preread_wait_workers), and
+     * an -o error must not wait for that. */
+    if (bwa_verbose >= 4 && !aux.legacy_reader) {
+        preread_wait_workers();
+        if (aux.fr2 != NULL)
+            fprintf(stderr, "[0000] bgzf_threads: %d and %d decode workers started\n",
+                    in.bgzf_started[0], in.bgzf_started[1]);
+        else
+            fprintf(stderr, "[0000] bgzf_threads: %d decode workers started\n", in.bgzf_started[0]);
     }
 
     /* Pipeline depth. The 3-step pipeline (read / process / write) is gated by
@@ -4670,11 +5998,13 @@ int main_mem(int argc, char *argv[])
 #endif
 
     tim = __rdtsc();
+    const double wall_process0 = realtime();
 
     /* Relay process function */
     process(&aux, fp, fp2, pipe_workers);
 
     tprof[PROCESS][0] += __rdtsc() - tim;
+    const double wall_process1 = realtime();
 
     if (sp_enabled()) {
         struct rusage ru; getrusage(RUSAGE_SELF, &ru);
@@ -4731,9 +6061,11 @@ int main_mem(int argc, char *argv[])
         exit_code = 1;
     }
     if (meth_mode_local && g_meth_bam_writer != NULL) {
-        int rc = meth_bam_writer_close(g_meth_bam_writer);
-        if (rc != 0) {
-            fprintf(stderr, "[meth] ERROR: BAM writer close rc=%d\n", rc);
+        /* The last buffered records leave here, so a failure is a failed write. */
+        errno = 0;
+        if (meth_bam_writer_close(g_meth_bam_writer) != 0) {
+            fprintf(stderr, "ERROR: failed to write or close the --meth output '%s': %s\n",
+                    is_o ? out_path : "-", bwa_output_strerror("write error"));
             exit_code = 1;
         }
         g_meth_bam_writer = NULL;
@@ -4743,13 +6075,25 @@ int main_mem(int argc, char *argv[])
      * clear it. The retired f/r chrom map and un-converted ref fold no longer
      * exist. */
     g_meth_orig_pac = NULL;
+    /* The SAM text's last bytes leave here (whatever the FILE still buffers),
+     * so a failure here is a failed write: report it and exit non-zero. */
     if (out_opened) {
-        fclose(aux.fp);
+        if (fclose(aux.fp) != 0) {
+            fprintf(stderr, "ERROR: failed to close the output file '%s': %s\n", out_path, strerror(errno));
+            exit_code = 1;
+        }
+    } else if (fflush(aux.fp) != 0) {
+        fprintf(stderr, "ERROR: failed to write the output (stdout): %s\n", strerror(errno));
+        exit_code = 1;
     }
 
     if (bam_writer != NULL) {
+        /* The last buffered blocks and the EOF marker leave here, so a failure
+         * is a failed write. */
+        errno = 0;
         if (bam_writer_close(bam_writer) != 0) {
-            fprintf(stderr, "[bam_writer] ERROR: close returned non-zero\n");
+            fprintf(stderr, "[bam_writer] ERROR: close returned non-zero (failed to write the BAM output '%s'): %s\n",
+                    is_o ? out_path : "-", bwa_output_strerror("write error"));
             exit_code = 1;
         }
         aux.bam_writer = NULL;
@@ -4801,6 +6145,15 @@ int main_mem(int argc, char *argv[])
                 sc ? 100.0 * (double)sk / (double)sc : 0.0);
     }
 #endif
+
+    /* -v 4 only: where the wall time of the run went outside the alignment
+     * itself, next to load_index's own phase line. `teardown` ends here, so it
+     * leaves out what the process still does after main_mem returns. */
+    if (bwa_verbose >= 4)
+        fprintf(stderr, "[M::%s] wall (s): setup=%.3f index=%.3f pre_pipeline=%.3f pipeline=%.3f "
+                "teardown=%.3f\n", __func__, wall_index0 - wall_main0, wall_index1 - wall_index0,
+                wall_process0 - wall_index1, wall_process1 - wall_process0,
+                realtime() - wall_process1);
 
     return exit_code;
 }

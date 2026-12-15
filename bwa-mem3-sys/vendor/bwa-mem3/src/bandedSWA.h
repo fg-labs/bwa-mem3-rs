@@ -238,6 +238,33 @@ static inline BswFreedPair bsw_freed_pair(const int8_t *mat, int8_t w_match,
     return p;
 }
 
+// Per-row freed cells, for the 16-bit compaction drivers' inline scoring of an asymmetric
+// matrix. Expressible when the ACGT diagonal is w_match and each reference row ACGT has at most
+// one off-diagonal cell that is not w_mismatch (to any value). That covers every --meth matrix:
+// genomic (one cell freed to a match), collapsed (a cell and its mirror, one per row) and neutral
+// (one cell freed to 0). Such a cell scores as the symmetric matrix overridden on one read code
+// per reference row: score(r, q) = q == read[k] && r == ref[k] ? val[k] : sym(r, q). A kernel
+// hoists the row's override (read code and value per lane) out of the cell loop. N cells are
+// w_ambig in every kernel, so mat's N row and column are not read.
+struct BswRowFree { bool ok; int n; int8_t ref[4], read[4], val[4]; };
+static inline BswRowFree bsw_row_free(const int8_t *mat, int8_t w_match, int8_t w_mismatch, int m = 5)
+{
+    BswRowFree f;
+    f.ok = true; f.n = 0;
+    for (int i = 0; i < 4; i++) { f.ref[i] = 0; f.read[i] = 0; f.val[i] = 0; }
+    for (int i = 0; i < 4; i++) {
+        int freed = 0;
+        for (int j = 0; j < 4; j++) {
+            const int8_t v = mat[i * m + j];
+            if (i == j) { if (v != w_match) f.ok = false; continue; }
+            if (v == w_mismatch) continue;
+            if (freed++ == 0) { f.ref[f.n] = (int8_t) i; f.read[f.n] = (int8_t) j; f.val[f.n] = v; f.n++; }
+            else f.ok = false;
+        }
+    }
+    return f;
+}
+
 typedef struct dnaSeqPair
 {
     int32_t idr, idq, id;
@@ -271,6 +298,8 @@ typedef struct dnaSeqPair
     // (mat_ot, frees C->T), 0 = OB (mat_ob, frees G->A); -1 = non-meth
     // (default; the kernels never read this field, so it does not perturb
     // the non-meth getScores8/16 results — proven by the unchanged goldens).
+    // Extension pairs carry their region's strand-adjusted hypothesis here
+    // (mem_alnreg_t.meth_strand_hyp, same values), set where they are staged.
     int8_t meth_hyp = -1;
     // Certified probe rung's band (ungapped_analyze_pb's probe band): equal to a
     // nonzero tight_band, and also set on non-HIT pairs with
@@ -284,6 +313,64 @@ typedef struct dnaSeqPair
     int16_t probe_band = 0;
 }SeqPair;
 
+/* The certified probe rung's band need for a pair: its probe band (a negative
+ * FP_PROBE_BAND_NUM0 marker counts as 0) plus the clip slack the rung certifies with.
+ * bsw_tb_probe_rung keys its buckets on it and certifies with it, and the kernels read it
+ * (bsw_lane_band, bsw_group_band), so the two always agree on a pair's need. */
+static inline int bsw_probe_w_need(int probe_band, int slack)
+{
+    /* Summed wide and saturated: a slack near INT_MAX (a huge clip penalty) must read as a need
+     * past every width, not wrap to a negative one. */
+    const int64_t need = (int64_t) (probe_band < 0 ? 0 : probe_band) + slack;
+    return need > INT32_MAX ? INT32_MAX : (int) need;
+}
+
+/* A pair's band need under set_lane_band_slack: with a slack >= 0, a pair with a nonzero
+ * probe_band needs min(w, its w_need); otherwise (no slack, or no probe band) the call's w. */
+static inline int bsw_lane_band(int w, const SeqPair &sp, int slack)
+{
+    if (slack < 0 || sp.probe_band == 0) return w;
+    const int need = bsw_probe_w_need(sp.probe_band, slack);
+    return need < w ? need : w;
+}
+
+/* BWA3_PROBE_RUNG_STATS: how many lane groups (the batch wrappers and the AVX2 8-bit driver,
+ * which band a group at its widest need) and lanes (the drivers that band each lane on its own,
+ * and the scalar kernel) this thread's kernels set up below their call's w under
+ * set_lane_band_slack. Counted once per group or lane at setup, never in a cell loop, through an
+ * out-of-line cold call so the kernels' code is unchanged when nothing runs narrow; the probe
+ * rung reads it around a bucket call. Both are defined in simd_dispatch.cpp, a TU built once
+ * (not per tier), so every kernel copy shares them. */
+extern __thread uint64_t bsw_lane_band_narrow;
+__attribute__((cold, noinline)) void bsw_lane_band_note_narrow(void);
+
+/* bsw_lane_band for a kernel lane: counts the lane in bsw_lane_band_narrow when it runs below w. */
+static inline int bsw_lane_band_counted(int w, const SeqPair &sp, int slack)
+{
+    const int b = bsw_lane_band(w, sp, slack);
+    if (b < w) bsw_lane_band_note_narrow();
+    return b;
+}
+
+/* The band a lane group of the batch wrappers runs at under set_lane_band_slack: the widest
+ * bsw_lane_band of its `nreal` real pairs p[0..nreal), so at most w and at least each pair's
+ * own need. One width for the whole group, because a group shares its column range (the union
+ * of its lanes' bands) and takes the unmasked cell loop only on the columns inside every
+ * lane's band: lanes narrower than their neighbours save no column and move the columns
+ * between the two widths to the masked loop. The group then runs exactly as a call at that
+ * width does (the kernels apply their usual max_ins / max_del clamp per lane on top). */
+static inline int bsw_group_band(int w, const SeqPair *p, int nreal, int slack)
+{
+    if (slack < 0) return w;
+    int g = 0;
+    for (int l = 0; l < nreal; l++) {
+        const int b = bsw_lane_band(w, p[l], slack);
+        if (b > g) g = b;
+    }
+    if (nreal <= 0) return w;
+    if (g < w) bsw_lane_band_note_narrow();
+    return g;
+}
 
 typedef struct dnaOutScore
 {
@@ -305,7 +392,8 @@ typedef struct {
 #define BSW_COMPACT_GROUPS_AVX512  4    /* groups per superblock, AVX-512BW (64 lanes) */
 #define BSW_COMPACT_GROUPS_MAX     32
 /* Bands of w <= 30 (the short probe rungs of the extension ladder) have few early-finishing
- * lanes, so compaction would only pay its driver overhead there; they keep the plain wrapper. */
+ * lanes, so compaction would only pay its driver overhead there; they do not compact (AVX2 runs
+ * them, and every one-group call, on the driver's lean row at one group per superblock). */
 #define BSW_COMPACT_MIN_W_DEFAULT  31
 
 /* Same-row lane compaction in getScores16 (set_lane_compaction16; the drivers are
@@ -336,9 +424,11 @@ typedef struct {
 
 /* Running totals of one kernel object's compaction work (lane_compaction_counts()):
  * superblocks run, lanes moved, and groups retired by evacuation (a group whose lanes all
- * finished is not counted). Never reset. */
+ * finished is not counted), and lanes stopped early by the exact lane stop (xstops; see
+ * bsw_exact_stop_enabled; a lane stopped on its last row, which would have ended there anyway,
+ * is not counted: bsw_early_stops, bsw16_early_stops). Never reset. */
 struct BswCompactCounts {
-    uint64_t superblocks = 0, moves = 0, retired = 0;
+    uint64_t superblocks = 0, moves = 0, retired = 0, xstops = 0;
 };
 
 /* Running totals of the 8-bit extension batches one kernel object ran in each score domain
@@ -356,6 +446,10 @@ struct BswScoreDomainCounts {
  * they agree). See "CpG arm" in bandedSWA.cpp. */
 #define BSW_CPG_C5 5
 #define BSW_CPG_G6 6
+
+/* The 16-bit compaction drivers' "no freed read code" in a row's override vector (C16_SBT_OVR):
+ * equal to no read code in any 16-bit SoA stream (0..3, N 0xFFFF or AMBQ16, pad DUMMY2). */
+#define BSW16_OVR_NONE 0x7F7F
 
 /* Function alignment of the smithWaterman*_8 / _16 extension kernels. Their
  * cell loops are sensitive to where they fall relative to 64-byte boundaries:
@@ -386,9 +480,27 @@ struct BswScoreDomainCounts {
  * overrides for these pure-virtual methods. If that build is ever needed,
  * either tighten the guards on these decls to match the cpp side, or
  * provide scalar wrappers. */
+/* A kernel object's DP scratch slab: `bytes` bytes at `base` (64-byte aligned), or {NULL, 0} for
+ * an object that has none to lend. */
+struct BswScratch {
+    void *base;
+    size_t bytes;
+    BswScratch() : base(nullptr), bytes(0) {}
+    BswScratch(void *base_, size_t bytes_) : base(base_), bytes(bytes_) {}
+};
+
 class IBandedPairWiseSW {
 public:
     virtual ~IBandedPairWiseSW() = default;
+
+    /* The scratch slab this object runs its getScores8 / getScores16 calls in, for a second
+     * kernel object to run in too (make_bsw_kernel_m_scratch; BswSmallNarrow does this for the
+     * AVX2 kernel in the AVX-512BW one's slab, the only pair that shares). No result of a call
+     * depends on what the slab held when the call started: it comes from the allocator
+     * uninitialised, and test_bsw_small_narrow.cpp overwrites it between calls of that pair. Two
+     * objects may use one slab only if their calls never overlap in time and the lender outlives
+     * the borrower. {NULL, 0} (the default) when the object has no slab to lend. */
+    virtual BswScratch scratch() const { return BswScratch(); }
 
     virtual int scalarBandedSWA(int qlen, const uint8_t *query, int tlen,
                                 const uint8_t *target, int32_t w,
@@ -480,6 +592,22 @@ public:
      * before any (possibly multi-threaded) getScores call. */
     virtual void set_guard_overshoot(bool on) = 0;
 
+    /* Band needs for the certified probe rung. With slack >= 0, a pair whose probe_band is
+     * nonzero needs only bsw_lane_band(w, pair, slack) <= w, the width the rung certifies it
+     * at, and a call runs it at a width between that and w:
+     *   - the getScores8/16 batch wrappers run each lane group at the widest need among its
+     *     pairs (bsw_group_band), exactly as a call at that width runs it. So does the AVX2
+     *     8-bit lane-compaction driver, through which the AVX2 getScores8 sends every call
+     *     while lane compaction is on: each group starts at its widest need, and a lane moved
+     *     to another group keeps the band it started with;
+     *   - the other lane-compaction drivers (NEON and AVX-512BW 8-bit, every 16-bit one) and
+     *     scalarBandedSWAWrapper run each pair at its own need.
+     * slack < 0 (the default) runs every pair at w. Only the rung sets it, around its own
+     * bucket calls: the ladder's pairs carry probe bands too and must run at the ladder's w.
+     * Not for concurrent use. */
+    virtual void set_lane_band_slack(int slack) = 0;
+    virtual int lane_band_slack() const = 0;
+
     /* --meth-context cpg: switch getScores8/16 to the CpG arm. The object must
      * be built on a 7-code matrix (m = 7, meth_model.h) whose ACGT block is the
      * plain symmetric matrix and whose only other difference from it is one
@@ -487,7 +615,9 @@ public:
      * fr_val, which must not exceed w_match (the band clamp and the 8-bit
      * envelope bound a cell by w_match). The targets it scores are
      * CpG-labelled windows (codes 0..3, 5, 6).
-     * Every result equals scalarBandedSWA's on the same object. OT passes
+     * Every result equals scalarBandedSWA's on the same object, except gscore and gtle on a
+     * lane the 8-bit compaction drivers' exact lane stop retires once every caller is bound to
+     * clip it (see set_lane_compaction). OT passes
      * (METH_C, METH_T, mat7_ot's C5 x T cell), OB (METH_G, METH_A, mat7_ob's
      * G6 x A cell). Set once at setup, before any getScores call; there is no
      * way back. */
@@ -496,13 +626,17 @@ public:
     /* Same-row lane compaction in getScores8 (NEON, AVX2 and AVX-512BW tiers; a no-op on the
      * others). A batch runs in superblocks of `groups` lane groups in row lockstep, and the
      * live lanes of a group are moved into dead lanes of the others once they fit, so finished
-     * pairs stop costing vector rows. Every result field equals the plain wrapper's (exact by
-     * lane independence; see bandedSWA_compact.inc). `groups` <= 0 runs the plain wrapper;
+     * pairs stop costing vector rows. Score, qle, tle and max_off equal the plain wrapper's
+     * (exact by lane independence; see bandedSWA_compact.inc), and so do gscore and gtle except
+     * on a lane the exact lane stop retires once its final gscore is bound to be clipped by
+     * every caller (gscore <= score - end bonus; bsw_exact_stop_enabled in bsw_compact.h), where
+     * they are the query-end capture at the stop. `groups` <= 0 runs the plain wrapper;
      * larger values are capped at BSW_COMPACT_GROUPS_MAX. Only bands w >= `min_w` compact, and
-     * only batches of more than one lane group. The defaults are the measured production
-     * setting: on AVX-512BW 4 groups, on AVX2 6, on NEON 8 groups where the plain kernel's
-     * own row is the lean one (BSW8_ROW_LEAN; the compaction driver always runs that row), off
-     * otherwise (Apple silicon), all at w >= 31. Other values exist for the unit tests, which
+     * only batches of more than one lane group (with compaction on, AVX2 runs the calls that do
+     * not compact on the driver's lean row, one group per superblock). The defaults are the
+     * measured production setting: on AVX-512BW 4 groups, on AVX2 6, on NEON 8 groups on every aarch64
+     * build, Apple silicon included (BSW8_ROW_LEAN; the compaction driver always runs that row), off
+     * only in -DBSW8_ROW_LEAN=0 builds, all at w >= 31. Other values exist for the unit tests, which
      * compare the two paths on the same build. Set at setup, before getScores; like the rest
      * of this object's state it is not for concurrent use. */
     virtual void set_lane_compaction(int groups, int min_w) = 0;
@@ -526,6 +660,13 @@ public:
 
     /* This object's 16-bit compaction totals since construction (all zero without it). */
     virtual BswCompactCounts lane_compaction16_counts() const = 0;
+
+    /* Whether this object's last getScores8 / getScores16 call ran an 8-bit compaction driver
+     * (false after a getScores16 call, a plain-wrapper call, or none yet). Only those drivers
+     * take the exact lane stop's clip-bound arm, which may leave gscore / gtle at their value at
+     * the stop on a lane every caller clips, so a result from any other call is exact in every
+     * field. Not read on the alignment path. */
+    virtual bool lane_compaction8_ran() const = 0;
 };
 
 /* Factory: returns a per-tier concrete BandedPairWiseSW. Construction
@@ -569,6 +710,12 @@ extern "C" IBandedPairWiseSW *make_bsw_kernel_m_avx2(int, int, int, int, int, in
                                                      const int8_t*, int8_t, int8_t, int, int);
 extern "C" IBandedPairWiseSW *make_bsw_kernel_m_avx512bw(int, int, int, int, int, int,
                                                          const int8_t*, int8_t, int8_t, int, int);
+/* As make_bsw_kernel_m_avx2, run in a borrowed scratch slab when it is large enough (see
+ * BandedPairWiseSW's constructor). Only the AVX2 tier has a caller (BswSmallNarrow at the
+ * AVX-512BW tier); the symbol exists for every tier because the kernel TU is compiled per tier. */
+extern "C" IBandedPairWiseSW *make_bsw_kernel_m_scratch_avx2(int, int, int, int, int, int,
+                                                             const int8_t*, int8_t, int8_t, int, int,
+                                                             void*, size_t);
 extern "C" IBandedPairWiseSW *make_bsw_kernel_sse41(int, int, int, int, int, int,
                                                     const int8_t*, int8_t, int8_t, int);
 extern "C" IBandedPairWiseSW *make_bsw_kernel_sse42(int, int, int, int, int, int,
@@ -587,15 +734,23 @@ class BandedPairWiseSW final : public IBandedPairWiseSW {
 public:
     uint64_t SW_cells;
 
-    /* `m_` is the alphabet size of `mat_` (see make_banded_pair_wise_sw). */
+    /* `m_` is the alphabet size of `mat_` (see make_banded_pair_wise_sw).
+     *
+     * `borrowed` is another kernel object's scratch slab (IBandedPairWiseSW::scratch) to run
+     * in instead of allocating one. It is used only when it is 64-byte aligned and at least as
+     * large as the slab this object would allocate for `numThreads`; otherwise (and for the
+     * default {NULL, 0}) the object allocates and owns its own. The caller keeps a borrowed slab
+     * alive for this object's lifetime and never runs the two objects' calls at the same time. */
     BandedPairWiseSW(const int o_del, const int e_del, const int o_ins,
                      const int e_ins, const int zdrop,
                      const int end_bonus, const int8_t *mat_,
                      const int8_t w_match, const int8_t w_mismatch, int numThreads,
-                     int m_ = 5);
+                     int m_ = 5, BswScratch borrowed = BswScratch());
     ~BandedPairWiseSW();
 
-    // Owns dp_slab_ via raw pointer; copying or moving would alias the
+    BswScratch scratch() const override { return BswScratch(dp_slab_, dp_slab_bytes_); }
+
+    // Owns dp_slab_ via raw pointer (unless borrowed); copying or moving would alias the
     // allocation and double-free on destruction. Disable both.
     BandedPairWiseSW(const BandedPairWiseSW&)            = delete;
     BandedPairWiseSW& operator=(const BandedPairWiseSW&) = delete;
@@ -610,17 +765,24 @@ public:
     bool guard_overshoot_ = false;
     void set_guard_overshoot(bool on) override { guard_overshoot_ = on; }
 
+    // Band-need slack for the certified probe rung (see set_lane_band_slack); -1 = off.
+    int lane_band_slack_ = -1;
+    void set_lane_band_slack(int slack) override { lane_band_slack_ = slack < 0 ? -1 : slack; }
+    int lane_band_slack() const override { return lane_band_slack_; }
+
     void set_meth_cpg(int fr_ref_base, int fr_read, int fr_val) override;
 
     // Same-row lane compaction settings, read by getScores8 on the NEON, AVX2 and AVX-512BW tiers
     // (unused elsewhere). The constructor sets the tier's default; see set_lane_compaction.
     int compact_groups_ = 0;
     int compact_min_w_  = BSW_COMPACT_MIN_W_DEFAULT;
+    bool compact8_ran_  = false;   // lane_compaction8_ran: set by every getScores8 / getScores16 call
     void set_lane_compaction(int groups, int min_w) override {
         compact_groups_ = groups <= 0 ? 0 : (groups > BSW_COMPACT_GROUPS_MAX ? BSW_COMPACT_GROUPS_MAX : groups);
         compact_min_w_  = min_w;
     }
     BswCompactCounts lane_compaction_counts() const override { return compact_counts_; }
+    bool lane_compaction8_ran() const override { return compact8_ran_; }
     BswScoreDomainCounts bsw8_score_domain_counts() const override { return domain_counts_; }
 
     // Scalar code section
@@ -661,7 +823,7 @@ public:
                                    uint16_t numThreads,
                                    int32_t w);
 
-    template <bool CPG>
+    template <bool CPG, bool SHARE_OE>
     BSW_KERNEL_ALIGN
     void smithWaterman128_8(uint8_t seq1SoA[],
                             uint8_t seq2SoA[],
@@ -677,7 +839,7 @@ public:
 #if defined(__aarch64__)
     // Same-row lane compaction: superblocks of K 16-lane groups in row lockstep; see
     // bandedSWA_compact.inc and set_lane_compaction.
-    template <bool CPG>
+    template <bool CPG, bool SHARE_OE>
     void smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
                                            uint8_t *seqBufRef,
                                            uint8_t *seqBufQer,
@@ -686,7 +848,7 @@ public:
                                            int K);
     // The 16-bit kernel's: superblocks of K 8-lane groups in block lockstep, R rows per block;
     // see bandedSWA_compact16.inc and set_lane_compaction16.
-    template <bool CPG>
+    template <bool CPG, bool SHARE_OE, bool OVR>
     void smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                                             uint8_t *seqBufRef,
                                             uint8_t *seqBufQer,
@@ -711,7 +873,7 @@ public:
                                      uint16_t numThreads,
                                      int32_t w);
 
-    template <bool CPG>
+    template <bool CPG, bool SHARE_OE>
     BSW_KERNEL_ALIGN
     void smithWaterman128_16(uint16_t seq1SoA[],
                              uint16_t seq2SoA[],
@@ -747,7 +909,7 @@ public:
                                    uint16_t numThreads,
                                    int32_t w);
 
-    template <bool CPG>
+    template <bool CPG, bool SHARE_OE>
     BSW_KERNEL_ALIGN
     void smithWaterman256_8(uint8_t seq1SoA[],
                             uint8_t seq2SoA[],
@@ -761,14 +923,17 @@ public:
                             int32_t w,
                             uint8_t myband[]);
     // Same-row lane compaction: superblocks of K 32-lane groups in row lockstep; see
-    // bandedSWA_compact256.inc and set_lane_compaction.
-    template <bool CPG>
+    // bandedSWA_compact256.inc and set_lane_compaction. At K = 1 it is the lean row without
+    // compaction (getScores8's calls that do not compact); `counted` false keeps such a call out
+    // of lane_compaction_counts.
+    template <bool CPG, bool SHARE_OE>
     void smithWatermanBatchWrapper8Compact(SeqPair *pairArray,
                                            uint8_t *seqBufRef,
                                            uint8_t *seqBufQer,
                                            int32_t numPairs,
                                            int32_t w,
-                                           int K);
+                                           int K,
+                                           bool counted = true);
     // 16 bit vector code section
     void getScores16(SeqPair *pairArray,
                      uint8_t *seqBufRef,
@@ -785,7 +950,7 @@ public:
                                      uint16_t numThreads,
                                      int32_t w);
 
-    template <bool CPG>
+    template <bool CPG, bool SHARE_OE>
     BSW_KERNEL_ALIGN
     void smithWaterman256_16(uint16_t seq1SoA[],
                              uint16_t seq2SoA[],
@@ -801,7 +966,7 @@ public:
                              uint16_t myband[]);
     // The 16-bit kernel's lane compaction: superblocks of K 16-lane groups in block lockstep,
     // R rows per block; see bandedSWA_compact16_256.inc and set_lane_compaction16.
-    template <bool CPG>
+    template <bool CPG, bool SHARE_OE, bool OVR>
     void smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                                             uint8_t *seqBufRef,
                                             uint8_t *seqBufQer,
@@ -859,7 +1024,7 @@ public:
                                      uint16_t numThreads,
                                      int32_t w);
     
-    template <bool CPG>
+    template <bool CPG, bool SHARE_OE>
     BSW_KERNEL_ALIGN
     void smithWaterman512_16(uint16_t seq1SoA[],
                              uint16_t seq2SoA[],
@@ -875,7 +1040,7 @@ public:
                              uint16_t myband[]);
     // The 16-bit kernel's lane compaction: superblocks of K 32-lane groups in block lockstep,
     // R rows per block; see bandedSWA_compact16_512.inc and set_lane_compaction16.
-    template <bool CPG>
+    template <bool CPG, bool SHARE_OE, bool OVR>
     void smithWatermanBatchWrapper16Compact(SeqPair *pairArray,
                                             uint8_t *seqBufRef,
                                             uint8_t *seqBufQer,
@@ -905,7 +1070,7 @@ private:
                                         int32_t numPairs,
                                         uint16_t numThreads,
                                         int32_t w);
-    template <bool SIGNED8, bool CPG>
+    template <bool SIGNED8, bool CPG, bool SHARE_OE>
     BSW_KERNEL_ALIGN
     void smithWaterman512_8Impl(uint8_t seq1SoA[],
                                 uint8_t seq2SoA[],
@@ -918,7 +1083,7 @@ private:
                                 int zdrop,
                                 int32_t w,
                                 uint8_t myband[]);
-    template <bool SIGNED8, bool CPG>
+    template <bool SIGNED8, bool CPG, bool SHARE_OE>
     void smithWatermanBatchWrapper8CompactImpl(SeqPair *pairArray,
                                                uint8_t *seqBufRef,
                                                uint8_t *seqBufQer,
@@ -930,6 +1095,15 @@ private:
     int end_bonus, zdrop;
     int o_del, o_ins, e_del, e_ins;
     const int8_t *mat;
+
+    // Whether a deletion and an insertion open at one cost, o_del + e_del == o_ins + e_ins (bwa's
+    // default -O 6 -E 1 does). The extension kernels and their lane-compaction drivers take it as
+    // their SHARE_OE template argument, chosen once per call: every cell opens both gaps from the
+    // same M as max(M - oe, 0), so under SHARE_OE the deletion reuses the insertion's value
+    // instead of computing the identical one again. The extension costs need not match;
+    // only the open-plus-extend sum is shared. Unequal sums run the general instantiation. The CpG
+    // arm (CPG = true) always runs the general one, to keep its instantiation count down.
+    bool bsw_share_oe() const { return o_del + e_del == o_ins + e_ins; }
 
     int8_t w_match;
     int8_t w_mismatch;
@@ -966,6 +1140,9 @@ private:
     // load that runs once per SIMD batch, not in the DP inner loop -- not worth it.
     bool         bsw_gen_mat_;              // bsw_generic_matrix(...) || bsw_force_generic_matrix()
     BswFreedCell bsw_fc_;
+    // the 16-bit compaction drivers score a generic matrix inline when bsw_rf_.ok (else the
+    // pre-pass); false when gen_mat is only forced (BWAMEM3_FORCE_GENMAT keeps the pre-pass)
+    BswRowFree   bsw_rf_;
     int8_t       bsw_pmat_bytes_[16]  __attribute__((aligned(16)));  // build_pmat16 (aligned _mm_load_si128)
     int8_t       bsw_amat_bytes_[16]  __attribute__((aligned(16)));  // build_amat16 (aligned _mm_load_si128)
     int16_t      bsw_pmat16_lut_[32]  __attribute__((aligned(16)));  // build_pmat16_lut (AVX-512 16b, loadu)
@@ -980,12 +1157,16 @@ private:
     // Single 64-byte-aligned slab backing F8_/H8_/H8__/F16_/H16_/H16__
     // and the per-thread SBT pre-pass scratch (sbt8_/sbt16_). The eight
     // member pointers above/below are views into this slab; the destructor
-    // frees only `dp_slab_`. sbt8_ / sbt16_ moved off the stack — the
+    // frees only `dp_slab_`, and only when this object allocated it
+    // (dp_slab_owned_; a borrowed slab belongs to the object that lent it).
+    // sbt8_ / sbt16_ moved off the stack — the
     // 16-bit variant (MAX_SEQ_LEN16 * SIMD_WIDTH16 * 2 bytes) is multi-MB
     // and was a stack-overflow risk on small-stack threads.
     int8_t  *sbt8_;
     int16_t *sbt16_;
     void *dp_slab_;
+    size_t dp_slab_bytes_;
+    bool dp_slab_owned_;
 
     // The CpG arm (set_meth_cpg): when cpg_ is set the wrappers run the kernels'
     // CPG = true instantiations, which score the one gated cell

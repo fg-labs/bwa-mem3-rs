@@ -91,6 +91,28 @@ static inline int pwrite_all_status(int fd, const void* buf, size_t len, off_t o
     return 0;
 }
 
+// The read-side counterpart for a caller that handles the failure itself: pread
+// exactly `len` bytes at `off`, retrying EINTR and short reads, each request
+// clamped as pwrite_all_status's. True on success; false on a read error (errno
+// set) or an end of file before `len` bytes (errno 0).
+static inline bool pread_all(int fd, void* buf, size_t len, off_t off,
+                             size_t max_chunk = IO_MAX_ONCE)
+{
+    uint8_t* p = static_cast<uint8_t*>(buf);
+    while (len > 0) {
+        ssize_t r = pread(fd, p, pwrite_request_size(len, max_chunk), off);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) { errno = 0; return false; }
+        p   += (size_t)r;
+        len -= (size_t)r;
+        off += (off_t)r;
+    }
+    return true;
+}
+
 // Fatal wrapper: aborts via err_fatal on any failure. `what` names the buffer.
 static inline void pwrite_all(int fd, const void* buf, size_t len, off_t off,
                               const char* what, size_t max_chunk = IO_MAX_ONCE)
@@ -131,13 +153,26 @@ size_t fmi_pread_request_size(size_t remaining);
  * short file. */
 void fmi_pread_from_stream(FILE *fp, const char *path, void *dst, size_t nbytes, int nthreads);
 
-/* Worker count for the index load: the caller's request clamped to [1, 8]
- * (bandwidth-bound past ~8), overridable via BWA3_LOAD_THREADS (clamped to 64).
- * A malformed override is warned about once and ignored. Always returns >= 1.
+/* Default cap on the index-load workers for a CPU identity (as from
+ * bwa3_host_cpu_identity): 4 on AMD Zen 3 (bwa3_cpu_is_zen3), 8 on every other
+ * host. Pure, so it is unit-testable. */
+int index_load_threads_default_cap(int is_amd, uint32_t family, uint32_t model);
+
+/* index_load_threads_default_cap for this host, resolved once. */
+int index_load_threads_host_cap(void);
+
+/* Worker count for the index load: the caller's request clamped to [1, cap]
+ * (a cap below 1 counts as 1), overridable via BWA3_LOAD_THREADS (clamped to
+ * 64). A malformed override is warned about and ignored. Always returns >= 1.
  * When `override_applied` is non-NULL it is set to whether a valid
  * BWA3_LOAD_THREADS value set the result (false for an unset, empty or
  * malformed one), so a caller can tell an explicit cap from the default.
  * Exposed so the fail-closed env-parse is unit-testable without an index. */
+int index_load_threads_capped(int n_threads, int cap, bool *override_applied = nullptr);
+
+/* index_load_threads_capped with this host's cap (index_load_threads_host_cap):
+ * the caller's request clamped to [1, 8], or [1, 4] on AMD Zen 3 (the load is
+ * bandwidth-bound past ~8), overridable via BWA3_LOAD_THREADS. */
 int index_load_threads(int n_threads, bool *override_applied = nullptr);
 
 #endif

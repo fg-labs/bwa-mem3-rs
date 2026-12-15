@@ -1,18 +1,26 @@
 // src/simd_dispatch.cpp
 #include "simd_dispatch.h"
+#include "kswv_small_narrow.h"
+#include "bsw_small_narrow.h"
+#include "rescue_env.h"   /* bwa3_env_pin01_parse */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <memory>
+#include <atomic>
 #include <mutex>
+#include <array>
 #if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
 #include <cpuid.h>
 #define BWA3_HAVE_CPUID_H 1
 #endif
 
 static int g_tier = BWAMEM3_TIER_NONE;
-static int g_host_capability = BWAMEM3_TIER_NONE;  /* raw detect_x86_tier(),
-                                                      preserved before
-                                                      BWAMEM3_FORCE_TIER */
+/* The host's floor capability: the highest tier whose non-kernel instruction
+ * set (ARCH_FLAGS) the host has, which the host-floor precheck compares against
+ * the build tier. Independent of BWAMEM3_FORCE_TIER, and of the extra subsets
+ * only the kernel objects need (see bwamem3_x86_kernel_tier). */
+static int g_host_capability = BWAMEM3_TIER_NONE;
 static std::once_flag g_init_flag;
 
 /* Build-time tier — what the compiler emitted for this TU and (because the
@@ -41,16 +49,94 @@ static constexpr int g_build_tier = BWAMEM3_TIER_SSE41;
 static constexpr int g_build_tier = BWAMEM3_TIER_NONE;
 #endif
 
+/* Pure helpers: rank a set of x86 CPU features (each 0 or 1) as a tier. They are
+ * defined on every architecture so the unit tests can drive them anywhere.
+ *
+ * The floor tier is what the non-kernel translation units need. An
+ * arch=avx512bw build compiles them with AVX-512 F and BW only (Makefile
+ * ARCH_FLAGS), so VL and DQ do not count toward it.
+ *
+ * The kernel tier is the highest tier whose kernel objects the host can run.
+ * The avx512bw kernels are also built with VL and DQ (Makefile
+ * KERNEL_FLAGS_avx512bw), so that tier needs all three; a host without them
+ * runs the avx2 kernels, which every build carries. */
+static int x86_tier_ladder(int avx512bw, int avx2, int avx, int sse42, int sse41)
+{
+    if (avx512bw) return BWAMEM3_TIER_AVX512BW;
+    if (avx2)     return BWAMEM3_TIER_AVX2;
+    if (avx)      return BWAMEM3_TIER_AVX;
+    if (sse42)    return BWAMEM3_TIER_SSE42;
+    if (sse41)    return BWAMEM3_TIER_SSE41;
+    return BWAMEM3_TIER_NONE;
+}
+
+extern "C" int bwamem3_x86_floor_tier(int avx512bw, int avx512vl, int avx512dq,
+                                      int avx2, int avx, int sse42, int sse41)
+{
+    (void)avx512vl;
+    (void)avx512dq;
+    return x86_tier_ladder(avx512bw, avx2, avx, sse42, sse41);
+}
+
+extern "C" int bwamem3_x86_kernel_tier(int avx512bw, int avx512vl, int avx512dq,
+                                       int avx2, int avx, int sse42, int sse41)
+{
+    return x86_tier_ladder(avx512bw && avx512vl && avx512dq, avx2, avx, sse42, sse41);
+}
+
 #if defined(__x86_64__) || defined(__i386__)
-static int detect_x86_tier(void)
+/* 1 when the host has the scalar extensions the avx2 and avx512bw tiers are
+ * built with besides their vector ISA (Makefile X86_SCALAR_EXT_FLAGS): BMI1,
+ * BMI2, LZCNT, MOVBE and POPCNT. Every AVX2 CPU has all five (Haswell, every
+ * Zen), but a hypervisor can expose AVX2 while masking BMI, and such a host
+ * must be refused cleanly instead of faulting on the first BMI instruction:
+ * the non-kernel code of an avx2 or avx512bw build uses them too, so there is
+ * no lower tier in the binary for it to fall back to. Read from CPUID
+ * directly: GCC's __builtin_cpu_supports does not name LZCNT or MOVBE (Clang's
+ * does), and this builds with both. */
+static int g_x86_scalar_ext_missing = 0;
+static int x86_has_scalar_ext(void)
+{
+#ifdef BWAMEM3_TESTING
+    /* Test-only: BWAMEM3_TESTING_NO_SCALAR_EXT=1 reports the five extensions
+     * missing, so host_floor_enforce.sh can check the refusal on an AVX2 host. */
+    {
+        const char *t = getenv("BWAMEM3_TESTING_NO_SCALAR_EXT");
+        if (t != NULL && t[0] == '1') return 0;
+    }
+#endif
+#ifdef BWA3_HAVE_CPUID_H
+    unsigned a, b, c, d;
+    if (!__get_cpuid(1, &a, &b, &c, &d)) return 0;
+    const int movbe = (c >> 22) & 1, popcnt = (c >> 23) & 1;
+    if (!__get_cpuid_count(7, 0, &a, &b, &c, &d)) return 0;
+    const int bmi1 = (b >> 3) & 1, bmi2 = (b >> 8) & 1;
+    if (!__get_cpuid(0x80000001u, &a, &b, &c, &d)) return 0;
+    const int lzcnt = (c >> 5) & 1;
+    return movbe && popcnt && bmi1 && bmi2 && lzcnt;
+#else
+#error "x86 builds need <cpuid.h> (GCC or Clang) for the BMI1/BMI2/LZCNT/MOVBE/POPCNT host check"
+#endif
+}
+
+/* Reads CPUID once and ranks it twice: *floor_tier for the host-floor
+ * precheck, *kernel_tier for kernel dispatch. */
+static void detect_x86_tiers(int *floor_tier, int *kernel_tier)
 {
     __builtin_cpu_init();
-    if (__builtin_cpu_supports("avx512bw")) return BWAMEM3_TIER_AVX512BW;
-    if (__builtin_cpu_supports("avx2"))     return BWAMEM3_TIER_AVX2;
-    if (__builtin_cpu_supports("avx"))      return BWAMEM3_TIER_AVX;
-    if (__builtin_cpu_supports("sse4.2"))   return BWAMEM3_TIER_SSE42;
-    if (__builtin_cpu_supports("sse4.1"))   return BWAMEM3_TIER_SSE41;
-    return BWAMEM3_TIER_NONE;
+    /* The avx2 and avx512bw tiers are built with BMI1/BMI2/LZCNT/MOVBE/POPCNT
+     * too; a host without them ranks as avx at most, below the avx2 floor. */
+    const int scalar_ext = x86_has_scalar_ext();
+    const int bw    = scalar_ext && __builtin_cpu_supports("avx512bw");
+    const int vl    = __builtin_cpu_supports("avx512vl") != 0;
+    const int dq    = __builtin_cpu_supports("avx512dq") != 0;
+    const int avx2  = scalar_ext && __builtin_cpu_supports("avx2");
+    const int avx   = __builtin_cpu_supports("avx") != 0;
+    const int sse42 = __builtin_cpu_supports("sse4.2") != 0;
+    const int sse41 = __builtin_cpu_supports("sse4.1") != 0;
+    if (!scalar_ext && __builtin_cpu_supports("avx2")) g_x86_scalar_ext_missing = 1;
+    *floor_tier  = bwamem3_x86_floor_tier(bw, vl, dq, avx2, avx, sse42, sse41);
+    *kernel_tier = bwamem3_x86_kernel_tier(bw, vl, dq, avx2, avx, sse42, sse41);
 }
 #endif
 
@@ -70,21 +156,8 @@ const char *bwamem3_simd_tier_name(int tier)
 
 int bwamem3_simd_tier(void) { return g_tier; }
 
-/* Internal: parse the same strings bwamem3_simd_tier_name returns. */
-static int parse_tier_name(const char *name)
-{
-    if (name == NULL || name[0] == '\0') return -1;
-    if (!strcmp(name, "avx512bw")) return BWAMEM3_TIER_AVX512BW;
-    if (!strcmp(name, "avx2"))     return BWAMEM3_TIER_AVX2;
-    if (!strcmp(name, "avx"))      return BWAMEM3_TIER_AVX;
-    if (!strcmp(name, "sse42"))    return BWAMEM3_TIER_SSE42;
-    if (!strcmp(name, "sse4.2"))   return BWAMEM3_TIER_SSE42;
-    if (!strcmp(name, "sse41"))    return BWAMEM3_TIER_SSE41;
-    if (!strcmp(name, "sse4.1"))   return BWAMEM3_TIER_SSE41;
-    if (!strcmp(name, "neon"))     return BWAMEM3_TIER_NEON;
-    if (!strcmp(name, "scalar"))   return BWAMEM3_TIER_NONE;
-    return -1;
-}
+/* Internal: parse the same strings bwamem3_simd_tier_name returns (bwamem3_parse_tier_name). */
+static int parse_tier_name(const char *name) { return bwamem3_parse_tier_name(name); }
 
 /* Pure helper: returns 1 if host_tier can run a binary built at build_tier.
  * x86 tiers and NEON are orthogonal — a binary built for NEON cannot run on
@@ -142,6 +215,34 @@ extern "C" int bwamem3_format_host_floor_error(char *buf, size_t bufsz,
     return n;
 }
 
+/* Pure helper: the refusal for a host that reports AVX2 (or AVX-512BW) but
+ * hides one of the scalar extensions the avx2 and avx512bw floors are built
+ * with. It replaces bwamem3_format_host_floor_error's generic text, which would
+ * call such a host "avx" and say it cannot run bwa-mem3 at all. Same buffer
+ * contract as bwamem3_format_host_floor_error. */
+extern "C" int bwamem3_format_scalar_ext_error(char *buf, size_t bufsz, int build_tier)
+{
+    if (buf == NULL || bufsz == 0) return -1;
+    const char *build_name = bwamem3_simd_tier_name(build_tier);
+    int n = snprintf(buf, bufsz,
+        "[E::bwamem3] this host reports AVX2 but hides at least one of BMI1, BMI2, "
+        "LZCNT, MOVBE and POPCNT (every AVX2 CPU has all five; a virtual machine "
+        "can mask them). This binary's SIMD floor (%s) uses them in non-kernel "
+        "translation units as well as in its avx2 and avx512bw kernels, so there "
+        "is no lower tier in it to fall back to: running would SIGILL on the "
+        "first such instruction.\n"
+        "\n"
+        "To run bwa-mem3 here, expose the host CPU's flags to the guest (for "
+        "example, -cpu host in QEMU/KVM, or the host-passthrough CPU model in "
+        "libvirt).\n",
+        build_name);
+    if (n < 0 || (size_t)n >= bufsz) {
+        buf[bufsz - 1] = '\0';
+        return -1;
+    }
+    return n;
+}
+
 extern "C" int bwamem3_host_meets_floor(void)
 {
     bwamem3_simd_init();
@@ -153,8 +254,13 @@ extern "C" void bwamem3_enforce_host_floor(void)
     bwamem3_simd_init();
     if (!bwamem3_check_host_floor(g_host_capability, g_build_tier)) {
         char buf[1024];
-        bwamem3_format_host_floor_error(buf, sizeof(buf),
-                                        g_host_capability, g_build_tier);
+#if defined(__x86_64__) || defined(__i386__)
+        if (g_x86_scalar_ext_missing)
+            bwamem3_format_scalar_ext_error(buf, sizeof(buf), g_build_tier);
+        else
+#endif
+            bwamem3_format_host_floor_error(buf, sizeof(buf),
+                                            g_host_capability, g_build_tier);
         fputs(buf, stderr);
         /* exit (not _exit) so stdio flushes before the process tears down. */
         exit(2);
@@ -168,8 +274,10 @@ extern "C" void bwamem3_enforce_host_floor(void)
      * implementation -- getScores8()/getScores16() on the sse41/sse42/avx
      * tiers are exit() stubs -- so a paired-end run that reached mate rescue
      * would abort mid-run. Refuse up front with the same clean exit(2). Since
-     * g_tier defaults to the host tier (>= avx2 here, or this precheck would
-     * already have exited), g_tier < avx2 can only be a forced downgrade.
+     * g_tier defaults to the host's kernel tier, which is at least avx2 on a
+     * host that passed the precheck above (the floor is avx2 or higher, and a
+     * host missing only AVX-512VL or DQ still runs the avx2 kernels), g_tier <
+     * avx2 can only be a forced downgrade.
      * `version`/help never call this, so forcing a sub-AVX2 tier stays
      * available there for introspection. */
 #if defined(__x86_64__) || defined(__i386__)
@@ -188,22 +296,29 @@ extern "C" void bwamem3_enforce_host_floor(void)
 #endif
 }
 
+/* Pure helper: the oldest CPU family each x86 build floor runs on, for the
+ * `SIMD floor:` line. It names what the non-kernel code needs (avx512bw: AVX-512
+ * F and BW, first in Skylake-X), not a psABI level: the floor check verifies
+ * only the tier's own subsets, not the rest of an x86-64-v3 / -v4 set. */
+extern "C" const char *bwamem3_simd_floor_label(int build_tier)
+{
+    switch (build_tier) {
+      case BWAMEM3_TIER_AVX512BW: return "Skylake-X 2017+";
+      case BWAMEM3_TIER_AVX2:     return "Haswell 2013+";
+      case BWAMEM3_TIER_AVX:      return "Sandy Bridge 2011+";
+      case BWAMEM3_TIER_SSE42:    return "Nehalem 2008+";
+      case BWAMEM3_TIER_SSE41:    return "Penryn 2007+";
+      default:                    return "scalar";
+    }
+}
+
 extern "C" void bwamem3_print_version_simd(FILE *f)
 {
     bwamem3_simd_init();
 
 #if defined(__x86_64__) || defined(__i386__)
-    const char *floor_paren = "x86 floor";
-    switch (g_build_tier) {
-      case BWAMEM3_TIER_AVX512BW: floor_paren = "x86-64-v4, Skylake-X 2017+"; break;
-      case BWAMEM3_TIER_AVX2:     floor_paren = "x86-64-v3, Haswell 2013+";   break;
-      case BWAMEM3_TIER_AVX:      floor_paren = "Sandy Bridge 2011+";          break;
-      case BWAMEM3_TIER_SSE42:    floor_paren = "x86-64-v2, Nehalem 2008+";    break;
-      case BWAMEM3_TIER_SSE41:    floor_paren = "Penryn 2007+";                break;
-      default:                    floor_paren = "scalar";                       break;
-    }
     fprintf(f, "SIMD floor: %s (%s); kernels: sse41 sse42 avx avx2 avx512bw\n",
-            bwamem3_simd_tier_name(g_build_tier), floor_paren);
+            bwamem3_simd_tier_name(g_build_tier), bwamem3_simd_floor_label(g_build_tier));
 #elif defined(__aarch64__) || defined(__ARM_NEON)
     fprintf(f, "SIMD floor: neon (aarch64 baseline); kernels: neon\n");
 #else
@@ -233,6 +348,16 @@ extern "C" void bwamem3_print_version_simd(FILE *f)
      * [W::*] warning in the codebase, and so 'bwa-mem3 version | grep ^SIMD'
      * in CI scripts isn't contaminated by the warning line. */
     if (!bwamem3_check_host_floor(g_host_capability, g_build_tier)) {
+#if defined(__x86_64__) || defined(__i386__)
+        if (g_x86_scalar_ext_missing) {
+            fprintf(stderr, "[W::bwa-mem3] this host reports AVX2 but hides at least one "
+                       "of BMI1, BMI2, LZCNT, MOVBE and POPCNT, which the binary's "
+                       "floor (%s) also uses; 'bwa-mem3 mem' will refuse to run. "
+                       "Expose the host CPU's flags to the guest to run it.\n",
+                    bwamem3_simd_tier_name(g_build_tier));
+            return;
+        }
+#endif
         fprintf(stderr, "[W::bwa-mem3] this host (%s) is below the binary's floor "
                    "(%s); 'bwa-mem3 mem' will refuse to run. avx2 is the lowest "
                    "supported floor.\n",
@@ -244,25 +369,29 @@ extern "C" void bwamem3_print_version_simd(FILE *f)
 /* The body of bwamem3_simd_init. Called at most once via std::call_once. */
 static void bwamem3_simd_init_body(void)
 {
+    int kernel_capability;
 #if defined(__x86_64__) || defined(__i386__)
-    g_host_capability = detect_x86_tier();
+    detect_x86_tiers(&g_host_capability, &kernel_capability);
 #elif defined(__aarch64__) || defined(__ARM_NEON)
     g_host_capability = BWAMEM3_TIER_NEON;
+    kernel_capability = BWAMEM3_TIER_NEON;
 #else
     g_host_capability = BWAMEM3_TIER_NONE;
+    kernel_capability = BWAMEM3_TIER_NONE;
 #endif
 
 #ifdef BWAMEM3_TESTING
     /* Test-only: BWAMEM3_TESTING_HOST_TIER overrides the detected host
-     * capability, so regression tests can simulate too-old hosts without
-     * actually being on one. Production builds (without -DBWAMEM3_TESTING)
-     * never compile this path. */
+     * capability (floor and kernel tier alike), so regression tests can
+     * simulate too-old hosts without actually being on one. Production builds
+     * (without -DBWAMEM3_TESTING) never compile this path. */
     {
         const char *injected = getenv("BWAMEM3_TESTING_HOST_TIER");
         if (injected != NULL && injected[0] != '\0') {
             int tier = parse_tier_name(injected);
             if (tier >= 0) {
                 g_host_capability = tier;
+                kernel_capability = tier;
             } else {
                 fprintf(stderr, "[W::%s] ignoring BWAMEM3_TESTING_HOST_TIER=%s "
                                 "(unknown tier)\n", __func__, injected);
@@ -271,7 +400,7 @@ static void bwamem3_simd_init_body(void)
     }
 #endif
 
-    g_tier = g_host_capability;
+    g_tier = kernel_capability;
 
     /* Build-vs-host gap (debug-only).
      *
@@ -378,6 +507,10 @@ void bwamem3_simd_init(void)
 #include "ksw.h"
 #include "sam_encode.h"
 
+/* See bandedSWA.h: defined here, in a TU built once (not per tier), so every kernel copy shares them. */
+__thread uint64_t bsw_lane_band_narrow = 0;
+void bsw_lane_band_note_narrow(void) { bsw_lane_band_narrow++; }
+
 #if defined(__x86_64__) || defined(__i386__)
 
 std::unique_ptr<IBandedPairWiseSW> make_banded_pair_wise_sw(
@@ -390,7 +523,18 @@ std::unique_ptr<IBandedPairWiseSW> make_banded_pair_wise_sw(
     switch (g_tier) {
       case BWAMEM3_TIER_AVX512BW:
         raw = make_bsw_kernel_m_avx512bw(o_del, e_del, o_ins, e_ins, zdrop, end_bonus,
-                                         mat, w_match, w_mismatch, numThreads, m); break;
+                                         mat, w_match, w_mismatch, numThreads, m);
+        if (bwa3_bsw_small_narrow_enabled())
+            raw = new BswSmallNarrow(
+                raw,
+                [=](BswScratch scratch) {
+                    return make_bsw_kernel_m_scratch_avx2(o_del, e_del, o_ins, e_ins, zdrop,
+                                                          end_bonus, mat, w_match, w_mismatch,
+                                                          numThreads, m, scratch.base,
+                                                          scratch.bytes);
+                },
+                kBswNarrowMax8, kBswNarrowMax16);
+        break;
       case BWAMEM3_TIER_AVX2:
         raw = make_bsw_kernel_m_avx2(o_del, e_del, o_ins, e_ins, zdrop, end_bonus,
                                      mat, w_match, w_mismatch, numThreads, m); break;
@@ -408,6 +552,10 @@ std::unique_ptr<IBandedPairWiseSW> make_banded_pair_wise_sw(
     return std::unique_ptr<IBandedPairWiseSW>(raw);
 }
 
+/* KswvSmallNarrow (kswv_small_narrow.h): the AVX-512BW tier's kswv, with calls that fit one AVX2
+ * lane group sent to the AVX2 kernel; BWA3_RESCUE_KSWV_NARROW=0 keeps every call on the AVX-512BW
+ * kernel (bwa3_kswv_small_narrow_enabled). */
+
 /* Mat-aware factory (issue 173): routes through the per-tier _mat overloads so
  * the chosen tier's concrete kswv runs freed-cell detection in its ctor. */
 std::unique_ptr<Ikswv> make_kswv(
@@ -420,8 +568,31 @@ std::unique_ptr<Ikswv> make_kswv(
     Ikswv *raw;
     switch (g_tier) {
       case BWAMEM3_TIER_AVX512BW:
-        raw = make_kswv_kernel_avx512bw_mat(o_del, e_del, o_ins, e_ins, w_match, w_mismatch,
-                                            numThreads, maxRefLen, maxQerLen, mat25, meth_cpg); break;
+    {
+        if (!bwa3_kswv_small_narrow_enabled()) {
+            raw = make_kswv_kernel_avx512bw_mat(o_del, e_del, o_ins, e_ins, w_match, w_mismatch,
+                                                numThreads, maxRefLen, maxQerLen, mat25, meth_cpg);
+            break;
+        }
+        /* The AVX2 kernel is built on the first call small enough for it (KswvSmallNarrow). mat25
+         * is copied into the factory: the caller's matrix need not outlive this call. Under
+         * meth_cpg it is the 7-code matrix (stride KSWV_NARROW_MAT_M = METH_M, meth_model.h), so
+         * the whole 7x7 is copied: a 5x5 copy would hand the narrow kernel's cpg check bytes past
+         * the end of the copy. */
+        std::array<int8_t, KSWV_NARROW_MAT_M * KSWV_NARROW_MAT_M> m{};
+        const bool has_m = mat25 != nullptr;
+        if (has_m) memcpy(m.data(), mat25, meth_cpg ? m.size() : 5 * 5);
+        raw = new KswvSmallNarrow(
+            make_kswv_kernel_avx512bw_mat(o_del, e_del, o_ins, e_ins, w_match, w_mismatch,
+                                          numThreads, maxRefLen, maxQerLen, mat25, meth_cpg),
+            [=]() {
+                return make_kswv_kernel_avx2_mat(o_del, e_del, o_ins, e_ins, w_match, w_mismatch,
+                                                 numThreads, maxRefLen, maxQerLen,
+                                                 has_m ? m.data() : nullptr, meth_cpg);
+            },
+            KswvSmallNarrow::gaps16_fit(o_del, e_del, o_ins, e_ins));
+        break;
+    }
       case BWAMEM3_TIER_AVX2:
         raw = make_kswv_kernel_avx2_mat(o_del, e_del, o_ins, e_ins, w_match, w_mismatch,
                                         numThreads, maxRefLen, maxQerLen, mat25, meth_cpg); break;
@@ -727,6 +898,12 @@ extern "C" int bwa3_x86_vendor_is_amd(uint32_t ebx, uint32_t ecx, uint32_t edx)
     return ebx == 0x68747541u && edx == 0x69746e65u && ecx == 0x444d4163u;
 }
 
+extern "C" int bwa3_x86_vendor_is_intel(uint32_t ebx, uint32_t ecx, uint32_t edx)
+{
+    /* "Genu" "ineI" "ntel" as little-endian 32-bit words in EBX, EDX, ECX. */
+    return ebx == 0x756e6547u && edx == 0x49656e69u && ecx == 0x6c65746eu;
+}
+
 extern "C" uint32_t bwa3_x86_cpu_family(uint32_t leaf1_eax)
 {
     const uint32_t base = (leaf1_eax >> 8) & 0xfu;
@@ -742,28 +919,122 @@ extern "C" uint32_t bwa3_x86_cpu_model(uint32_t leaf1_eax)
     return (base_family == 0x6u || base_family == 0xfu) ? (base | (ext << 4)) : base;
 }
 
-extern "C" void bwa3_host_cpu_identity(int *is_amd, uint32_t *family, uint32_t *model)
+/* The host's CPUID vendor, family and model, read once (thread-safe) for both
+ * accessors below, so the vendor lives behind one cache. All zero on a non-x86
+ * build or without <cpuid.h>. */
+namespace {
+struct HostCpu { int is_amd, is_intel; uint32_t family, model; };
+const HostCpu &host_cpu_cached()
 {
+    static HostCpu h = {0, 0, 0, 0};
 #ifdef BWA3_HAVE_CPUID_H
     static std::once_flag once;
-    static int      cached_amd = 0;
-    static uint32_t cached_family = 0;
-    static uint32_t cached_model = 0;
     std::call_once(once, [] {
         unsigned int a = 0, b = 0, c = 0, d = 0;
         if (!__get_cpuid(0, &a, &b, &c, &d)) return;
-        cached_amd = bwa3_x86_vendor_is_amd(b, c, d);
+        h.is_amd   = bwa3_x86_vendor_is_amd(b, c, d);
+        h.is_intel = bwa3_x86_vendor_is_intel(b, c, d);
         if (__get_cpuid(1, &a, &b, &c, &d)) {
-            cached_family = bwa3_x86_cpu_family(a);
-            cached_model  = bwa3_x86_cpu_model(a);
+            h.family = bwa3_x86_cpu_family(a);
+            h.model  = bwa3_x86_cpu_model(a);
         }
     });
-    *is_amd = cached_amd;
-    *family = cached_family;
-    *model  = cached_model;
-#else
-    *is_amd = 0;
-    *family = 0;
-    *model  = 0;
 #endif
+    return h;
+}
+} // namespace
+
+extern "C" void bwa3_host_cpu_identity(int *is_amd, uint32_t *family, uint32_t *model)
+{
+    const HostCpu &h = host_cpu_cached();
+    *is_amd = h.is_amd;
+    *family = h.family;
+    *model  = h.model;
+}
+
+extern "C" int bwa3_host_cpu_is_intel(void)
+{
+    return host_cpu_cached().is_intel;
+}
+
+extern "C" int bwa3_cpu_is_zen3(int is_amd, uint32_t family, uint32_t model)
+{
+    if (!is_amd || family != 0x19u) return 0;
+    return model <= 0x0fu || (model >= 0x20u && model <= 0x5fu);
+}
+
+extern "C" int bwa3_kswv_avx2_rowpair_default(int is_amd, int64_t l_pac)
+{
+    return is_amd != 0 || l_pac >= KSWV_AVX2_ROWPAIR_INTEL_MIN_LPAC;
+}
+
+static std::atomic<int64_t> g_kswv_ref_len{0};
+
+extern "C" void bwa3_kswv_set_ref_len(int64_t l_pac)
+{
+    g_kswv_ref_len.store(l_pac, std::memory_order_relaxed);
+}
+
+extern "C" int bwa3_kswv_avx2_rowpair_host_default(void)
+{
+    return bwa3_kswv_avx2_rowpair_default(host_cpu_cached().is_amd,
+                                          g_kswv_ref_len.load(std::memory_order_relaxed));
+}
+
+extern "C" int bwa3_kswv_avx512_addc_default(int is_amd, uint32_t family, uint32_t model)
+{
+    return bwa3_cpu_is_amd_zen4(is_amd, family, model) || bwa3_cpu_is_amd_zen5(is_amd, family, model);
+}
+
+#if defined(__x86_64__) || defined(__i386__)
+
+extern "C" int bwa3_kswv_avx512_addc_resolve(const char *env, int host_default)
+{
+    const int pin = bwa3_env_pin01_parse(env);
+    return pin >= 0 ? pin : host_default != 0;
+}
+
+extern "C" int bwa3_kswv_avx512_addc_host_default(void)
+{
+    static const int on = [] {
+        int is_amd = 0;
+        uint32_t family = 0, model = 0;
+        bwa3_host_cpu_identity(&is_amd, &family, &model);
+        return bwa3_kswv_avx512_addc_default(is_amd, family, model);
+    }();
+    return on;
+}
+#endif
+
+extern "C" int bwa3_cpu_splits_512(int is_amd, uint32_t family)
+{
+    return is_amd && family == 0x19u;
+}
+
+extern "C" int bwa3_bsw_small_narrow_parse_env(const char *env)
+{
+    return bwa3_env_pin01_parse(env);
+}
+
+extern "C" int bwa3_kswv_small_narrow_enabled(void)
+{
+    static const int on = rescue_env_toggle(rescue_env_raw("BWA3_RESCUE_KSWV_NARROW"), 1);
+    return on;
+}
+
+extern "C" int bwa3_bsw_small_narrow_enabled(void)
+{
+    static const int on = [] {
+        const char *env = getenv("BWA3_BSW_SMALL_NARROW");
+        const int pinned = bwa3_bsw_small_narrow_parse_env(env);
+        if (pinned >= 0) return pinned;
+        if (pinned == -2)
+            fprintf(stderr, "[W::bwa-mem3] ignoring BWA3_BSW_SMALL_NARROW=%s (expected 0 or 1)\n",
+                    env);
+        int is_amd = 0;
+        uint32_t family = 0, model = 0;
+        bwa3_host_cpu_identity(&is_amd, &family, &model);
+        return bwa3_cpu_splits_512(is_amd, family);
+    }();
+    return on;
 }

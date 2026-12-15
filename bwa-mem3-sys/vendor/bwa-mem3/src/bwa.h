@@ -93,7 +93,37 @@ typedef struct {
 	 * (R1 = 1 = OT/C->T, R2 = 0 = OB/G->A; SE = R1). -1 for non-meth. Used by the
 	 * seed-chemistry filter in meth_seed_to_orig to drop cross-chemistry seeds. */
 	int8_t meth_base_ot;
+	/* How `seq` holds the bases (BSEQ_SEQ_*, defined after the struct; the
+	 * packing is in read_pack.h): BSEQ_SEQ_ASCII (0, as read),
+	 * BSEQ_SEQ_PACKED (two bits a base, set only by mem's reader, between
+	 * ingest and the process step) or BSEQ_SEQ_UNPACKED (ASCII again, in the
+	 * process step's scratch, which is freed once the read's records are
+	 * built: seq dangles after that). Code tests only for BSEQ_SEQ_PACKED;
+	 * BSEQ_SEQ_UNPACKED is a marker, so a debugger can tell a read whose seq
+	 * points into that scratch from one the reader kept as ASCII. Every
+	 * producer zeroes the struct, so 0 is the default; only mem's pipeline sets
+	 * the others. Fits in the padding after
+	 * meth_base_ot, so sizeof(bseq1_t) is unchanged. */
+	uint8_t seq_packed;
+	/* Length of `sam` in bytes, set wherever `sam` is set, so the SAM writer
+	 * need not strlen each record. 0 means not known (the writer then uses
+	 * strlen): a record too long for 32 bits, or a producer that does not set
+	 * it. Fits in the padding after seq_packed, so sizeof(bseq1_t) is
+	 * unchanged. */
+	uint32_t l_sam;
 } bseq1_t;
+
+/* bseq1_t.seq_packed values. */
+#define BSEQ_SEQ_ASCII    0  /* seq: l_seq ASCII bytes + NUL, as read */
+#define BSEQ_SEQ_PACKED   1  /* seq: read_pack_bytes(l_seq) packed bytes, all A/C/G/T */
+#define BSEQ_SEQ_UNPACKED 2  /* seq: ASCII again, in the process step's scratch
+                              * (a marker only: no code tests for it) */
+
+/* The bseq1_t::l_sam value for a record of `l` bytes (0: too long to hold). */
+static inline uint32_t bseq_sam_len(size_t l)
+{
+	return l <= (size_t) UINT32_MAX ? (uint32_t) l : 0;
+}
 
 extern int bwa_verbose;
 extern char bwa_rg_id[256];
@@ -174,6 +204,12 @@ extern "C" {
 							 int64_t rb, int64_t re, int *score,
 							 int *n_cigar, int *NM, int nm_from_mat, int want_md);
 
+	/* The sum of mat[rseq[k] * 5 + query[k]] over k in [0, L) (bases 0..4, mat 5x5 target-major),
+	 * vectorised; query has q_before bytes before it and q_after from its start to its end in
+	 * readable memory, rseq r_before / r_after likewise. The --meth seed start score. */
+	int bwa_diag_score5_in(const int8_t *mat, int L, const uint8_t *query, const uint8_t *rseq,
+						   int q_before, int q_after, int r_before, int r_after);
+
 	/* emit_unpacked_ref=0 (the default) skips writing `<prefix>.0123`. `mem`
 	 * pac-fetches the original reference from `<prefix>.pac` on demand
 	 * (bns_get_seq_v2), so the unpacked `.0123` (~8x the `.pac`) is never read
@@ -194,10 +230,12 @@ extern "C" {
 	/* `compat` selects the output-compatibility target whose @HD policy the
 	 * header follows; NULL means COMPAT_TARGET_OFF (bwa-mem3's native output).
 	 * It shapes only the default @HD -- a user's -H or the index sidecar still
-	 * wins, and @SQ is untouched. */
+	 * wins, and @SQ is untouched. A failed or short write of the header to fp,
+	 * or one that leaves fp's error flag set, is fatal, naming `out_name` (the
+	 * -o path, or "-" for stdout; NULL: "-"). */
 	void bwa_print_sam_hdr2(const bntseq_t *bns, const char *idx_hdr_lines,
 	                        const char *hdr_line, FILE *fp,
-	                        const compat_target_t *compat);
+	                        const compat_target_t *compat, const char *out_name);
 	/* Append the complete output header that bwa_print_sam_hdr2 prints -- the
 	 * one definition the SAM-text and --bam writers share -- to `out`, ending
 	 * with `pg` (the @PG text; NULL for none). Precedence and the verbatim @SQ
@@ -205,6 +243,12 @@ extern "C" {
 	 * `out` could not be grown. */
 	int bwa_build_sam_hdr(kstring_t *out, const bntseq_t *bns, const char *idx_hdr_lines,
 	                      const char *hdr_line, const char *pg, const compat_target_t *compat);
+	/* Allocated copy without SQ naming an is_alt contig of bns. Keeps all
+	 * other records, including non-ALT AH tags, verbatim. Adds counts to
+	 * n_dropped/n_ah_kept. Caller initializes counters/failed to zero and
+	 * frees result. NULL input returns NULL; OOM sets *failed, returns NULL. */
+	char *bwa_drop_alt_sq(const char *lines, const bntseq_t *bns,
+	                      int *n_dropped, int *n_ah_kept, int *failed);
 	/* Append the generated @SQ record for `ann` (SN, LN, and AH:* when the
 	 * contig is ALT) to `out`, without a trailing newline. The single
 	 * definition shared by the SAM-text, --bam and --meth writers. Returns 0,

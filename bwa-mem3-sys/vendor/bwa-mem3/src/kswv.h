@@ -34,6 +34,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <stdint.h>
 #include <assert.h>
 #include "macro.h"
+#include "kswv_quantum.h"  // kswv_query_quantum8 (kswv_window_fits)
 
 #if !MAINY
 #include "ksw.h"
@@ -50,6 +51,121 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 
 #define MAX_SEQ_LEN_REF_SAM 2048
 #define MAX_SEQ_LEN_QER_SAM 512
+
+/* The longest reference window (rows) a kswv job may have. The kernels take a lane group's row count
+ * (its longest window) as an int32_t, but keep each lane's best row (te) in a 16-bit lane, written
+ * modulo 2^16 and holding -1 until the lane first improves. Read as unsigned (kswv_te_row), the lane
+ * is exact for rows 0..65534 while 0xFFFF stays reserved for "no hit", so a window may have at most
+ * 65535 rows (its last row is 65534). mem_matesw_batch_pre scores a longer window with the scalar
+ * ksw_align2, which has no such limit; it takes an insert-size bound far beyond ordinary libraries
+ * (for example an explicit -I) or a very long mate. Each batch wrapper asserts the limit. */
+#define KSWV_MAX_LEN1 UINT16_MAX
+
+/* A kernel's te lane as a row: the row (modulo 2^16) of the lane's last strict improvement, or -1 if
+ * it never improved. Rows stop at KSWV_MAX_LEN1 - 1 = 65534, so 0xFFFF is only ever "no hit". */
+static inline int kswv_te_row(int16_t lane) { return lane == -1 ? -1 : (int)(uint16_t)lane; }
+
+/* Whether the kernels can hold a rescue job of len1 reference rows against a len2-base mate: len1
+ * within KSWV_MAX_LEN1, and the mate's padded length within their int16_t column count. A lane
+ * group's column count (ncol) is its longest padded mate, the query quantum (len2 rounded up to 16
+ * for the 8-bit kernels, to 8 for the 16-bit ones), so a mate of more than 32,760 bases pads to 32768
+ * and wraps it negative: no columns run and every job of the group loses its rescue. The 8-bit
+ * quantum is never less than the 16-bit one, so bounding it covers both widths (len2 <= 32752). The
+ * score2 exclusion zone around te (te plus or minus val = ceil(score / qmax), val <= len2) is kept in
+ * int, so it no longer bounds len1. Each batch wrapper asserts both limits. */
+static inline bool kswv_window_fits(int64_t len1, int len2)
+{
+    return len1 <= KSWV_MAX_LEN1 && kswv_query_quantum8(len2) <= INT16_MAX;
+}
+
+/* Whether a window's last row plus its mate's length stays within INT16_MAX (len1 - 1 + len2 <=
+ * INT16_MAX): the windows the kernels scored while they kept the row count, te and the score2 zone in
+ * 16 bits, when every other window ran on ksw_align2. mem_matesw_batch_pre batches these whenever
+ * kswv_window_fits, kswv_i16_score_fits and kswv_gap_costs_fit hold, and a longer window only when
+ * the route cannot change its result (kswv_matches_ksw_align2; see kswv_rescue_admits). */
+static inline bool kswv_window_short(int64_t len1, int len2)
+{
+    return len1 - 1 + len2 <= INT16_MAX;
+}
+
+/* Whether one gap's positive constants and signed extension subtraction fit the 16-bit kernels.
+ * Opening sources are nonnegative, so E/F >= -(o + e); the next subtraction reaches -(o + 2e).
+ * INT16_MIN itself is safe, but o + e must also fit the positive lane constant. */
+static inline bool kswv_i16_gap_fits(int open, int extend)
+{
+    return (int64_t)open + extend <= INT16_MAX
+        && (int64_t)open + 2 * (int64_t)extend <= -(int64_t)INT16_MIN;
+}
+
+/* Whether both gaps' costs fit the kernels at the selected width (use8, the final matesw_use_u8
+ * decision): on the 8-bit kernels each open-plus-extend constant fits its uint8_t lane (o + e <=
+ * 255); on the 16-bit ones each gap passes kswv_i16_gap_fits. Otherwise a byte constant truncates,
+ * or a negative word gap state wraps positive. The sums are taken in 64 bits. */
+static inline bool kswv_gap_costs_fit(int o_ins, int e_ins, int o_del, int e_del, bool use8)
+{
+    return use8 ? (int64_t)o_ins + e_ins <= UINT8_MAX && (int64_t)o_del + e_del <= UINT8_MAX
+                : kswv_i16_gap_fits(o_ins, e_ins) && kswv_i16_gap_fits(o_del, e_del);
+}
+
+/* Whether no 16-bit score of a rescue job on a len2-base mate can pass INT16_MAX, under a matrix whose
+ * largest entry is qmax: len2 * qmax <= INT16_MAX. The 16-bit kernels add with wraparound where
+ * ksw_align2's ksw_i16 saturates, so on a job whose score can pass 32767 the two can report a
+ * different score, te, qe and score2, on a window of any length. A cell's score is at most len2 *
+ * qmax: each real query column adds at most qmax, the pad columns from len2 to the 16-bit quantum
+ * add 0 (as ksw_i16's do), and the gap states never exceed the cell scores they come from. So at
+ * the default -A 1 this always holds within kswv_window_fits (len2 <= 32752); it fails from 16,384
+ * bases at -A 2, 10,923 at -A 3, 6,554 at -A 5. Every 8-bit job passes (matesw_use_u8 admits only
+ * len2 * qmax + shift <= 254). mem_matesw_batch_pre batches no job for which it fails. The routing
+ * is the only enforcement: the 16-bit batch wrappers assert kswv_window_fits but not this bound (the
+ * 8-bit ones do assert theirs, kswv_u8_saturation_guard), since the tests that witness the
+ * wraparound stage such jobs on purpose, so a new caller of the 16-bit kernels must apply it too. */
+static inline bool kswv_i16_score_fits(int len2, int qmax)
+{
+    return (int64_t)len2 * qmax <= INT16_MAX;
+}
+
+/* Whether kswv gives ksw_align2's result, field for field, on any window it can hold, for a len2-base
+ * mate under a matrix whose largest entry is qmax and the supplied insertion/deletion gap costs, at
+ * any insertion gap open, 0 included. ksw_align2's lazy-F loop used to stop early at -O x,0 and miss
+ * a stripe-crossing insertion that kswv scores (#867); #886 made it exact there within the gap costs
+ * the last term below admits, so long windows at -O x,0 are batched too (#896). Precondition: both
+ * gap opens are non-negative and both extends positive, which the -O and -E parsers enforce (-O
+ * rejects a negative open, -E an extend below 1, and the presets set neither); at a negative open
+ * kswv and ksw_align2 can differ, and nothing here checks for one. Given that, it holds when:
+ *   - no 16-bit score can pass INT16_MAX: the 16-bit kernels add with wraparound where ksw_align2's
+ *     ksw_i16 saturates, so once a score can reach 32767 the two report different ends and score2. A
+ *     local score is at most len2 * qmax (kswv_i16_score_fits, which every batched window must
+ *     pass); this term bounds the padded quantum instead, which is stricter by up to 15 bases.
+ *     Inside kswv_rescue_admits it is redundant but for those 15 bases, so a long window whose
+ *     mate is that close to the bound runs ksw_align2 where kswv would give the same result. It is
+ *     kept so that this predicate holds on its own, as its tests and the long-window routing
+ *     (#810) were measured with it. (The 8-bit jobs are far below it.)
+ *   - both gaps' costs fit the selected width (kswv_gap_costs_fit, which kswv_rescue_admits also
+ *     requires of every window).
+ * mem_matesw_batch_pre batches a window that is not kswv_window_short only when this holds, so the
+ * route it takes, which can depend on the staging budget, never changes its result. */
+static inline bool kswv_matches_ksw_align2(int len2, int qmax, int o_ins, int e_ins, int o_del, int e_del,
+                                          bool use8)
+{
+    return (int64_t)kswv_query_quantum8(len2) * qmax <= INT16_MAX
+        && kswv_gap_costs_fit(o_ins, e_ins, o_del, e_del, use8);
+}
+
+/* Whether mem_matesw_batch_pre may batch a rescue window of len1 rows for a len2-base mate under a
+ * matrix whose largest entry is qmax, the selected width and gap costs, and kmer_narrowed if
+ * --rescue-kmer narrowed the window: the kernels hold it (kswv_window_fits), no 16-bit score can
+ * wrap (kswv_i16_score_fits), the gap costs fit the selected width (kswv_gap_costs_fit), and a
+ * window that is not kswv_window_short is also un-narrowed and on scoring where kswv gives
+ * ksw_align2's result (kswv_matches_ksw_align2). The caller adds the staging budget for a window
+ * of more than INT16_MAX rows; every window refused here runs ksw_align2 over the full window. */
+static inline bool kswv_rescue_admits(int64_t len1, int len2, int qmax, int o_ins, int e_ins,
+                                      int o_del, int e_del, bool use8, bool kmer_narrowed)
+{
+    if (!kswv_window_fits(len1, len2) || !kswv_i16_score_fits(len2, qmax)
+        || !kswv_gap_costs_fit(o_ins, e_ins, o_del, e_del, use8)) return false;
+    return kswv_window_short(len1, len2)
+        || (!kmer_narrowed && kswv_matches_ksw_align2(len2, qmax, o_ins, e_ins, o_del, e_del, use8));
+}
 
 #if MAINY
 #define KSW_XBYTE  0x10000
@@ -193,6 +309,14 @@ public:
      * dispatcher never depends on the concrete kswv layout. */
     virtual bool needsScalar() const = 0;
 
+    /* Whether the u8 kernels can score this freed-cell matrix through the
+     * additive code (kswv_freed_add_code in kswv.cpp) rather than the per-cell
+     * blend; the BWA3_RESCUE_ADDC / BWA3_RESCUE_ADDC512 switches decide whether
+     * they do. On the interface, like needsScalar, so a caller holding
+     * make_kswv's result need not know which per-tier class (or KswvSmallNarrow)
+     * it got. Production never asks; the unit tests do. */
+    virtual bool freedAddCode() const = 0;
+
 };
 
 /* Factory: returns a per-tier concrete kswv. Construction args mirror the
@@ -281,6 +405,11 @@ public:
 	 * ctor (symmetric / nullptr matrix). */
 	bool needsScalar() const override { return needs_scalar; }
 
+	/* Whether the u8 kernels score this freed-cell matrix through the
+	 * additive code (see kswv_freed_add_code in kswv.cpp) rather than the
+	 * per-cell blend. False without a freed cell, and under cpg. */
+	bool freedAddCode() const override { return addc; }
+
 	// kswv owns heap buffers (rowMax8/16, F/H/E vectors, etc.) freed in the
 	// destructor. Allowing copy/move would alias those allocations and make
 	// double-free / use-after-free trivial to introduce. Mirrors the same
@@ -333,7 +462,7 @@ private:
 	 * the pre-issue-173 kernel for the non-meth path. */
 	int kswv_neon_u8(uint8_t seq1SoA[],
 				     uint8_t seq2SoA[],
-				     int16_t nrow,
+				     int32_t nrow,
 				     int16_t ncol,
 				     SeqPair *p,
 				     kswr_t *aln,
@@ -351,12 +480,16 @@ private:
 	 * only) is the --meth-context cpg arm: the reference bytes carry CpG
 	 * labels, each row is decoded to base codes once, and the freed cell
 	 * applies only where the raw byte is the label fr_ref + 4 (see `cpg`).
-	 * Every other instantiation is instruction-identical to the pre-Cpg body. */
-	template<bool HasFreed, bool Cpg, bool USQADD, bool RowPair, bool LazyQE, bool FScan>
+	 * Every other instantiation is instruction-identical to the pre-Cpg body.
+	 * AddC (with HasFreed, not Cpg) scores the freed-cell matrix through the
+	 * additive code in `addc_row` / `addc_tbl` (see kswv_freed_add_code):
+	 * one saturating add and one table lookup per cell, with no per-cell
+	 * freed-cell compare or blend. */
+	template<bool HasFreed, bool Cpg, bool AddC, bool USQADD, bool RowPair, bool LazyQE, bool FScan>
 	KSWV_KERNEL_ALIGN
 	int kswv_neon_u8_impl(uint8_t seq1SoA[],
 					      uint8_t seq2SoA[],
-					      int16_t nrow,
+					      int32_t nrow,
 					      int16_t ncol,
 					      SeqPair *p,
 					      kswr_t *aln,
@@ -376,7 +509,7 @@ private:
 	/* Thin dispatcher: see kswv_neon_u8 above. */
 	int kswv_neon_16(int16_t seq1SoA[],
                      int16_t seq2SoA[],
-                     int16_t nrow,
+                     int32_t nrow,
                      int16_t ncol,
                      SeqPair *p,
                      kswr_t* aln,
@@ -394,7 +527,7 @@ private:
 	KSWV_KERNEL_ALIGN
 	int kswv_neon_16_impl(int16_t seq1SoA[],
                           int16_t seq2SoA[],
-                          int16_t nrow,
+                          int32_t nrow,
                           int16_t ncol,
                           SeqPair *p,
                           kswr_t* aln,
@@ -427,7 +560,7 @@ private:
 	 * the pre-issue-173 kernel for the non-meth path. Mirrors kswv_neon_u8. */
 	int kswv256_u8(uint8_t seq1SoA[],
 				   uint8_t seq2SoA[],
-				   int16_t nrow,
+				   int32_t nrow,
 				   int16_t ncol,
 				   SeqPair *p,
 				   kswr_t *aln,
@@ -436,12 +569,14 @@ private:
 				   int32_t numPairs,
 				   int phase);
 
-	/* Templated u8 kernel body; see kswv_neon_u8_impl. Sgn: the signed-domain FScan body. */
-	template<bool HasFreed, bool Cpg, bool FScan, bool Sgn>
+	/* Templated u8 kernel body; see kswv_neon_u8_impl. Sgn: the signed-domain FScan body.
+	 * RowPair sweeps two target rows per column (FScan bodies only; BWA3_RESCUE_ROWPAIR).
+	 * AddC: the additive-code freed-cell body, as in kswv_neon_u8_impl. */
+	template<bool HasFreed, bool Cpg, bool AddC, bool FScan, bool Sgn, bool RowPair>
 	KSWV_KERNEL_ALIGN
 	int kswv256_u8_impl(uint8_t seq1SoA[],
 				   uint8_t seq2SoA[],
-				   int16_t nrow,
+				   int32_t nrow,
 				   int16_t ncol,
 				   SeqPair *p,
 				   kswr_t *aln,
@@ -461,7 +596,7 @@ private:
 	/* Thin dispatcher: see kswv256_u8 above. */
 	int kswv256_16(int16_t seq1SoA[],
 				   int16_t seq2SoA[],
-				   int16_t nrow,
+				   int32_t nrow,
 				   int16_t ncol,
 				   SeqPair *p,
 				   kswr_t *aln,
@@ -475,7 +610,7 @@ private:
 	KSWV_KERNEL_ALIGN
 	int kswv256_16_impl(int16_t seq1SoA[],
 				   int16_t seq2SoA[],
-				   int16_t nrow,
+				   int32_t nrow,
 				   int16_t ncol,
 				   SeqPair *p,
 				   kswr_t *aln,
@@ -497,7 +632,7 @@ private:
 	 * the freed-cell flag. See kswv256_u8 / kswv_neon_u8. */
 	int kswv512_u8(uint8_t seq1SoA[],
 				   uint8_t seq2SoA[],
-				   int16_t nrow,
+				   int32_t nrow,
 				   int16_t ncol,
 				   SeqPair *p,
 				   kswr_t *aln,
@@ -507,12 +642,13 @@ private:
 				   int phase);
 
 	/* Templated u8 kernel body; see kswv_neon_u8_impl. RowPair sweeps two
-	 * target rows per column (FScan bodies only; BWA3_RESCUE_ROWPAIR). */
-	template<bool HasFreed, bool Cpg, bool FScan, bool Sgn, bool RowPair>
+	 * target rows per column (FScan bodies only; BWA3_RESCUE_ROWPAIR). AddC:
+	 * the additive-code freed-cell body, as in kswv_neon_u8_impl. */
+	template<bool HasFreed, bool Cpg, bool AddC, bool FScan, bool Sgn, bool RowPair>
 	KSWV_KERNEL_ALIGN
 	int kswv512_u8_impl(uint8_t seq1SoA[],
 				   uint8_t seq2SoA[],
-				   int16_t nrow,
+				   int32_t nrow,
 				   int16_t ncol,
 				   SeqPair *p,
 				   kswr_t *aln,
@@ -532,7 +668,7 @@ private:
 	/* Thin dispatcher: see kswv512_u8 above. */
 	int kswv512_16(int16_t seq1SoA[],
                    int16_t seq2SoA[],
-                   int16_t nrow,
+                   int32_t nrow,
                    int16_t ncol,
                    SeqPair *p,
                    kswr_t* aln,
@@ -546,7 +682,7 @@ private:
 	KSWV_KERNEL_ALIGN
 	int kswv512_16_impl(int16_t seq1SoA[],
                    int16_t seq2SoA[],
-                   int16_t nrow,
+                   int32_t nrow,
                    int16_t ncol,
                    SeqPair *p,
                    kswr_t* aln,
@@ -659,6 +795,19 @@ private:
 	 * Implies has_freed; fr_ref2/fr_read2 equal fr_ref/fr_read. Last member,
 	 * so every other member keeps its offset. */
 	bool cpg = false;
+
+	/* Additive code for the u8 freed-cell kernels (set by the mat-aware
+	 * ctor when has_freed and not cpg; see kswv_freed_add_code). A reference
+	 * byte r (0-4) is recoded once per row to addc_row[r] (0-7); a cell then
+	 * scores addc_tbl[addc_row[r] + s2] for every query byte s2 the wrapper
+	 * writes (0-3, AMBQ = 8), which equals the XOR table plus the freed-cell
+	 * override. The NEON and AVX2 u8 kernels use it unless BWA3_RESCUE_ADDC=0,
+	 * and the AVX-512BW u8 kernel where BWA3_RESCUE_ADDC512 says so (by default on AMD Zen 4 and Zen 5 only; see
+	 * kswv512_u8). addc false: no code exists and the kernel keeps the blend.
+	 * After cpg, so every earlier member keeps its offset. */
+	bool addc = false;
+	uint8_t addc_row[16] = {0};
+	int8_t addc_tbl[16] = {0};
 };
 
 #endif
